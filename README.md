@@ -5,6 +5,8 @@ cover art, metadata and everything the
 [MPD branch with Tidal](https://github.com/prietus/MPD/tree/tidal-oauth)
 offers.  With a plain MPD, everything except Tidal works as well.
 
+![venus in kitty: the queue, the cover of what is playing and the meters](docs/venus.webp)
+
 | | Tab | |
 |---|---|---|
 | `1` | Queue | what is playing, large, with the queue and a meter |
