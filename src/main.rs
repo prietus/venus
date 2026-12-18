@@ -3,6 +3,7 @@
 
 mod app;
 mod gfx;
+mod iterm;
 mod lyrics;
 mod meta;
 mod meter_art;

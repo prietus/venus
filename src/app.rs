@@ -9,7 +9,7 @@ use image::DynamicImage;
 use image::imageops::FilterType;
 use ratatui::layout::Size;
 use ratatui_image::Resize;
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -578,9 +578,12 @@ impl App {
                 self.protos.insert(exact.clone(), None);
                 let (image, picker, events, pk) = (image.clone(), self.picker.clone(), self.events.clone(), exact.clone());
                 tokio::task::spawn_blocking(move || {
-                    let proto = picker
-                        .new_protocol((*image).clone(), Size::new(cols, rows), Resize::Scale(Some(FilterType::Triangle)))
-                        .ok();
+                    let proto = if picker.protocol_type() == ProtocolType::Iterm2 {
+                        let font = picker.font_size();
+                        crate::iterm::cover(&image, cols, rows, (font.width, font.height), picker.tmux_detected())
+                    } else {
+                        picker.new_protocol((*image).clone(), Size::new(cols, rows), Resize::Scale(Some(FilterType::Triangle))).ok()
+                    };
                     let _ = events.send(Event::Proto(pk, proto));
                 });
             }

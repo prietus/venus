@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use ratatui::Frame;
 use ratatui::layout::{Rect, Size};
 use ratatui_image::Image;
+use ratatui_image::errors::Errors;
 use ratatui_image::picker::{Capability, Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
-use ratatui_image::protocol::iterm2::Iterm2;
 use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::sixel::Sixel;
 
@@ -30,6 +30,8 @@ const IMAGE_ID: u32 = 0x2a56_554d;
 const PIXELS_SHARED: usize = 700_000;
 const PIXELS_COMPRESSED: usize = 300_000;
 const PIXELS_AS_TEXT: usize = 120_000;
+/// The most for iTerm2, which gets a PNG each time.
+const PIXELS_ITERM2: usize = 1_000_000;
 
 /// Sixel and iTerm2 take a whole picture each time, which is slow:
 /// no more of them than one in this time.
@@ -111,13 +113,17 @@ impl MeterArt {
 
     /// A canvas for these cells and the size of a cell on it.
     fn canvas(&self, cols: u16, rows: u16) -> (Pixmap, f32, f32) {
-        let (cw, ch) = (self.cell.0 as f32, self.cell.1 as f32);
+        // iTerm2 tells the size of a cell in points
+        let points = if self.protocol == ProtocolType::Iterm2 { crate::iterm::SCALE as f32 } else { 1.0 };
+        let (cw, ch) = (self.cell.0 as f32 * points, self.cell.1 as f32 * points);
         let pixels = cols as f32 * cw * rows as f32 * ch;
-        // only kitty scales an image to its cells
+        // sixel is as large as its pixels are; the others scale an
+        // image to its cells
         let most = match self.protocol {
             ProtocolType::Kitty if self.shared_memory => PIXELS_SHARED,
             ProtocolType::Kitty if self.compress => PIXELS_COMPRESSED,
             ProtocolType::Kitty => PIXELS_AS_TEXT,
+            ProtocolType::Iterm2 => PIXELS_ITERM2,
             _ => usize::MAX,
         } as f32;
         let scale = if pixels > most { (most / pixels).sqrt() } else { 1.0 };
@@ -143,7 +149,7 @@ impl MeterArt {
                 ProtocolType::Kitty => {
                     Kitty::new(pixmap.into_image(), size, IMAGE_ID, self.tmux, self.compress, self.shared_memory).map(Protocol::Kitty)
                 }
-                ProtocolType::Iterm2 => Iterm2::new(pixmap.into_image(), size, self.tmux).map(Protocol::ITerm2),
+                ProtocolType::Iterm2 => crate::iterm::protocol(&pixmap.into_image(), size, self.tmux).ok_or(Errors::NoCap),
                 ProtocolType::Sixel => {
                     // sixel knows no translucent pixels
                     pixmap.flatten(self.ground);
