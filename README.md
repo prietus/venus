@@ -1,0 +1,128 @@
+# venus
+
+A terminal client for [MPD](https://www.musicpd.org/) in tabs, with
+cover art, metadata and everything the
+[MPD branch with Tidal](https://github.com/prietus/MPD/tree/tidal-oauth)
+offers.  With a plain MPD, everything except Tidal works as well.
+
+| | Tab | |
+|---|---|---|
+| `1` | Queue | what is playing, large, with the queue and a meter |
+| `2` | Library | the directories of MPD: local music and Tidal |
+| `3` | Albums | all albums (local and your Tidal favorites) |
+| `4` | Artists | all album artists; each one opens its albums |
+| `5` | Tidal | Home, For You, Explore, genres, moods, HiRes, mixes, new releases, your albums, artists, playlists, tracks |
+| `6` | Playlists | stored playlists, also those of Tidal; rename, delete, edit |
+| `7` | Search | albums, artists and songs, local and in all of Tidal |
+| `8` | Lyrics | lyrics which follow the song |
+| `9` | Info | all tags of a song, its album (credits, label) and its artist (biography) |
+| `0` | Server | outputs, replay gain, crossfade, statistics |
+
+- **Search** finds albums, artists and songs at once, grouped.  `/`
+  searches for words, `ctrl-f` by artist, album, title, genre and year.
+  `m` searches for the same everywhere, in the local music only or in
+  Tidal only.
+  An album opens with its tracks, an artist with all albums and, from
+  Tidal, top tracks, radio, similar artists and singles.  Each edition
+  of an album in Tidal is an album of its own, marked `◆`.
+- **Info** (`i` on any song): every tag MPD has, the format of the file
+  and what the DAC gets; from [MusicBrainz](https://musicbrainz.org)
+  the release, label, genres and credits; from Wikipedia the biography
+  of the artist, in your language (`VENUS_LANG=es`).  These are asked
+  only while the tab is open, like the lyrics.
+- `t` narrows any list while you type.
+- `A` shows the whole album of a song, `e` everything of its artist,
+  `r` a radio of songs like it (Tidal).
+- `f` makes a song, an album, an artist or a mix of Tidal a favorite
+  (`♥`), or not; `F` does that with the album, artist or mix which is
+  shown.  Saved mixes are in Tidal › Mixes & Radio.
+- `a` adds to the queue, `w` right after what is playing, `o` replaces
+  the queue.  `p` adds to a playlist or to a new one (in Tidal, if the
+  name begins with `Tidal: `).  `S` saves the queue, `Z` shuffles it.
+- Covers with the Kitty graphics protocol, Sixel, the iTerm2 protocol
+  or Unicode half blocks.
+- Meters (`v`, `V`): needles, crossed needles, loudness history,
+  spectrum, stereo image, levels.  MPD must have a `fifo` output; see
+  below.
+- Nothing waits: lists load in the background, and the playback keys
+  always work.
+
+## Build and run
+
+    cargo build --release
+
+The program is `target/release/venus`.  It needs Rust 1.90 or newer.
+
+    venus                      # MPD_HOST / MPD_PORT, or localhost:6600
+    venus bee.local
+    venus password@host:6601
+    venus --vu bee.local:6603 --meter spectrum bee.local
+
+`venus --help` lists the options; `VENUS_PROTOCOL`, `VENUS_VU`,
+`VENUS_METER`, `VENUS_DOTS` and `VENUS_LANG` set defaults.  Press `?`
+for the keys.
+
+Inside tmux, covers and meters drawn with pixels need
+`set -g allow-passthrough on`.
+
+## The meters
+
+MPD gives its audio to visualizers through a pipe.  Add this to
+`mpd.conf`:
+
+    audio_output {
+        type    "fifo"
+        name    "VU meter"
+        path    "/tmp/mpd.fifo"
+        format  "44100:16:2"
+    }
+
+If venus runs on the machine of MPD (`localhost` or a socket), it reads
+that pipe.  From another machine it asks
+[mpdvu](https://github.com/prietus/mpdvu), which runs next to MPD and
+sends only the levels, on port 6601.  `--vu` (or `VENUS_VU`) chooses
+something else:
+
+    venus --vu /run/mpd/vu.fifo
+    venus --vu bee.local:6603 bee.local
+    venus --vu off
+
+A pipe has one reader: where mpdvu is running, use it also locally
+(`--vu localhost`), or both get only pieces of the audio.  The spectrum
+and the stereo image take mpdvu 0.2.0 or newer when they come from it.
+
+`v` goes to the next meter and `V` to the one before; after the last
+one there is none.  `--meter` (or `VENUS_METER`) says which to start
+with: `needles`, `crossed`, `history`, `spectrum`, `mirror`, `curve`,
+`scope`, `vu` or `off`.
+
+Where the terminal shows images (Kitty graphics, Sixel, iTerm2) the
+meters are drawn with pixels, like those of
+[hasklets](https://github.com/prietus/hasklets); elsewhere, or with
+`--dots`, with braille dots and block characters.  `M` switches between
+the two.  Kitty graphics is the one made for this: a terminal on the
+same machine gets each frame through shared memory.  Sixel and iTerm2
+take a whole picture each time, so there the meters move a little less
+smoothly.  The dial with a needle is that of
+[mopytui](https://github.com/prietus/mopytui).
+
+## What MPD does not tell (yet)
+
+The client only speaks the MPD protocol.  Some things which Tidal knows
+do not come through it, so they are missing or approximate here:
+
+- An MPD which does not tell the Tidal ids of albums and artists (the
+  tags `TIDAL_ALBUMID` and `TIDAL_ARTISTID`) knows albums by artist and
+  title only: editions with the same title are shown together, top
+  tracks, radio and similar artists exist only for the artists you
+  follow, and a search cannot be limited to the albums and artists of
+  one place.
+- Without the command `tidalfavorite`, only songs can be favorites;
+  without `tidalid`, the albums, artists and mixes in the directories
+  of Tidal (e.g. in Home) can not.
+- Tidal's reviews, biographies, credits and lyrics; Info uses
+  MusicBrainz and Wikipedia instead, Lyrics uses lrclib.net.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
