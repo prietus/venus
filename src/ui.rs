@@ -446,10 +446,18 @@ fn preview(f: &mut Frame, area: Rect, app: &mut App) {
     let cover_key = app.preview_cover().map(|(key, _)| key);
     let text_rows = lines.len() as u16;
 
-    // next to the cover if there is room, else below it
-    let beside = area.width >= 64;
-    let max_cols = if beside { area.width * 46 / 100 } else { area.width };
-    let max_rows = if beside { area.height * 56 / 100 } else { area.height * 45 / 100 };
+    // The text goes next to the cover or below it, whichever leaves
+    // less of the area empty: next to it, unless the cover would be
+    // much smaller that way, as in a narrow and tall area.  Under a
+    // song there is nothing else, so its cover can be as tall as the
+    // area; under a list there is what it contains.
+    const TEXT: u16 = 28;
+    let song = matches!(entry, Entry::Song(_));
+    let beside_cols = (area.width * if song { 60 } else { 46 } / 100).min(area.width.saturating_sub(TEXT + 3));
+    let beside_rows = if song { area.height } else { area.height * 56 / 100 };
+    let stacked_rows = if song { area.height.saturating_sub(text_rows + 1) } else { area.height * 45 / 100 };
+    let beside = beside_cols >= 8 && cover_size(app, beside_cols, beside_rows).0 * 3 >= cover_size(app, area.width, stacked_rows).0 * 2;
+    let (max_cols, max_rows) = if beside { (beside_cols, beside_rows) } else { (area.width, stacked_rows) };
     let (cols, used) = match &cover_key {
         Some(key) => {
             let cover_area = Rect::new(area.x, area.y, max_cols, area.height);
@@ -462,9 +470,11 @@ fn preview(f: &mut Frame, area: Rect, app: &mut App) {
     let mut y = area.y;
     if used > 0 && beside {
         let x = area.x + cols + 3;
-        let text = Rect::new(x, area.y, area.right().saturating_sub(x), used);
+        // all of the text, also where the cover is shorter than it
+        let rows = used.max(text_rows).min(area.height);
+        let text = Rect::new(x, area.y, area.right().saturating_sub(x), rows);
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), text);
-        y += used + 1;
+        y += rows + 1;
     } else {
         if used > 0 {
             y += used + 1;
