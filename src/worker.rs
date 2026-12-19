@@ -10,8 +10,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::lyrics::Lyrics;
 use crate::meta::{AlbumInfo, ArtistInfo};
 use crate::model::{
-    ALBUM_GROUPS, ALBUM_ID, ARTIST_ID, AlbumRef, Caps, Edition, Entry, Node, PlayState, Query, Server, Service, Song, Source, Status, lsinfo,
-    parse_albums, parse_artists, parse_entries, parse_outputs, tidal_segment,
+    ALBUM_ID, ARTIST_ID, AlbumRef, Caps, Edition, Entry, Node, PlayState, Query, Server, Service, Song, Source, Status, lsinfo,
+    QOBUZ_ALBUM_ID, QOBUZ_ARTIST_ID, parse_albums, parse_artists, parse_entries, parse_outputs, tidal_segment,
 };
 use crate::mpd::{Conn, Error, Response, Target, all_of, filter, quote, term};
 
@@ -21,6 +21,9 @@ pub const FAVORITES: &str = "Tidal Favorites";
 
 /// The directories which the Tidal plugin adds to each artist.
 pub const ARTIST_EXTRAS: [&str; 4] = ["Top Tracks", "Radio", "Similar Artists", "Singles & EPs"];
+
+/// The ones of the Qobuz plugin: more kinds of releases.
+const QOBUZ_ARTIST_EXTRAS: [&str; 3] = ["Compilations", "Live", "Singles & EPs"];
 
 const SEARCH_SONGS: usize = 300;
 const SEARCH_ALBUMS: usize = 40;
@@ -35,6 +38,8 @@ pub struct Linked {
     /// Does it know the ids of Tidal's albums and artists
     /// ([`Caps::ids`])?
     pub ids: bool,
+    /// And those of Qobuz ([`Caps::qobuz_ids`])?
+    pub qobuz_ids: bool,
     /// The streaming services it is configured to play.
     pub services: Vec<Service>,
 }
@@ -154,12 +159,12 @@ fn rank(name: &str, wanted: &str) -> u8 {
 /// A `list album` command whose response tells Tidal's albums apart,
 /// if this MPD can do that.
 fn albums_command(command: &str, caps: &Caps) -> String {
-    if caps.ids { format!("{command}{ALBUM_GROUPS}") } else { command.to_owned() }
+    format!("{command}{}", caps.album_groups())
 }
 
 /// The same for `list albumartist`.
 fn artists_command(command: &str, caps: &Caps) -> String {
-    if caps.ids { format!("{command} group tidal_artistid") } else { command.to_owned() }
+    format!("{command}{}", caps.artist_groups())
 }
 
 async fn search(conn: &mut Conn, query: &Query, caps: &Caps) -> Result<Vec<Entry>, Error> {
@@ -235,23 +240,33 @@ async fn search(conn: &mut Conn, query: &Query, caps: &Caps) -> Result<Vec<Entry
 async fn artist(conn: &mut Conn, name: &str, id: &str, caps: &Caps) -> Result<Vec<Entry>, Error> {
     let mut id = id.to_owned();
     let mut albums;
+    let groups = caps.album_groups();
+    // the ids of Qobuz's artists come with the albums, where MPD knows them
+    let qobuz_group = if caps.qobuz_ids { " group qobuz_artistid" } else { "" };
+    let named;
 
     if caps.ids && !id.is_empty() {
-        // exactly this artist in Tidal, and the local music with this name
-        let command = format!("list album {} group date{ALBUM_GROUPS}", filter(&[(ARTIST_ID, "==", &id)]));
+        // exactly this artist in Tidal, and what else has this name:
+        // the local music, and Qobuz
+        let command = format!("list album {} group date{groups}", filter(&[(ARTIST_ID, "==", &id)]));
         albums = parse_albums(&conn.run(&command).await?.pairs);
 
-        let local = all_of(&[term("albumartist", "==", name), term(ALBUM_ID, "==", "")]);
-        let command = format!("list album {local} group date{ALBUM_GROUPS}");
-        albums.extend(parse_albums(&conn.run(&command).await?.pairs));
+        let other = all_of(&[term("albumartist", "==", name), term(ALBUM_ID, "==", "")]);
+        let command = format!("list album {other} group date{groups}{qobuz_group}");
+        named = conn.run(&command).await?.pairs;
+        albums.extend(parse_albums(&named));
     } else {
-        let command = format!("list album {} group date", filter(&[("albumartist", "==", name)]));
-        let command = if caps.ids { format!("{command}{ALBUM_GROUPS} group tidal_artistid") } else { command };
-        let pairs = conn.run(&command).await?.pairs;
+        let command = format!("list album {} group date{groups}{}{qobuz_group}", filter(&[("albumartist", "==", name)]), caps.artist_groups());
+        named = conn.run(&command).await?.pairs;
         // this is how Tidal calls the artist with this name
-        id = pairs.iter().find(|(k, v)| k == ARTIST_ID && !v.is_empty()).map(|(_, v)| v.clone()).unwrap_or_default();
-        albums = parse_albums(&pairs);
+        id = named.iter().find(|(k, v)| k == ARTIST_ID && !v.is_empty()).map(|(_, v)| v.clone()).unwrap_or_default();
+        albums = parse_albums(&named);
     }
+
+    // and this is how Qobuz does: the artist of most of these albums
+    let mut qobuz_ids: Vec<&str> = named.iter().filter(|(k, v)| k == QOBUZ_ARTIST_ID && !v.is_empty()).map(|(_, v)| v.as_str()).collect();
+    qobuz_ids.sort_unstable();
+    let qobuz_id = qobuz_ids.chunk_by(|a, b| a == b).max_by_key(|same| same.len()).map(|same| same[0].to_owned());
 
     for album in &mut albums {
         album.artist = name.to_owned();
@@ -271,10 +286,21 @@ async fn artist(conn: &mut Conn, name: &str, id: &str, caps: &Caps) -> Result<Ve
         }
     }
 
+    // what Qobuz adds: the other kinds of releases
+    let mut qobuz_extras = Vec::new();
+    if let (Some(prefix), Some(qobuz_id)) = (&caps.qobuz, &qobuz_id) {
+        let dir = format!("{prefix}Artist/{qobuz_id}");
+        qobuz_extras = QOBUZ_ARTIST_EXTRAS.iter().map(|name| Entry::node(Node::Dir(format!("{dir}/{name}")), *name)).collect();
+    }
+
     let mut entries = Vec::new();
-    if !extras.is_empty() {
-        entries.push(Entry::Header("Tidal".to_owned()));
-        entries.extend(extras);
+    for (service, extras) in [(Service::Tidal, extras), (Service::Qobuz, qobuz_extras)] {
+        if !extras.is_empty() {
+            entries.push(Entry::Header(service.name().to_owned()));
+            entries.extend(extras);
+        }
+    }
+    if !entries.is_empty() {
         entries.push(Entry::Header(format!("Albums · {}", albums.len())));
     }
     entries.extend(albums.iter().map(|a| a.entry(false)));
@@ -500,6 +526,12 @@ pub async fn idle(target: Target, events: UnboundedSender<Event>) {
                     Err(Error::Ack { .. }) => false,
                     Err(e) => break 'link e,
                 };
+                // an id which Qobuz can not have: MPD does not ask it
+                let qobuz_ids = match conn.run(&format!("count {}", filter(&[(QOBUZ_ALBUM_ID, "==", "-")]))).await {
+                    Ok(_) => true,
+                    Err(Error::Ack { .. }) => false,
+                    Err(e) => break 'link e,
+                };
                 // the plugins which are configured, not the ones MPD was built with
                 let services = match soft(conn.run("urlhandlers").await) {
                     Ok(handlers) => {
@@ -508,7 +540,7 @@ pub async fn idle(target: Target, events: UnboundedSender<Event>) {
                     }
                     Err(e) => break 'link e,
                 };
-                if events.send(Event::Link(Ok(Linked { ids, services }))).is_err() {
+                if events.send(Event::Link(Ok(Linked { ids, qobuz_ids, services }))).is_err() {
                     return;
                 }
                 loop {

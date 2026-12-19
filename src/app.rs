@@ -1109,6 +1109,7 @@ impl App {
             Event::Link(Ok(linked)) => {
                 self.online = true;
                 self.caps.ids = linked.ids;
+                self.caps.qobuz_ids = linked.qobuz_ids;
                 if self.configured != linked.services {
                     // another MPD than before, or another configuration:
                     // its libraries are looked for again
@@ -2080,7 +2081,7 @@ impl App {
     /// Qobuz, but can not change them.
     fn qobuz_keeps_favorites(&mut self) -> bool {
         let qobuz = match self.selected().filter(|_| self.tab.browses()) {
-            Some(Entry::Node { node: Node::Album { edition, .. }, .. }) => edition == Edition::Qobuz,
+            Some(Entry::Node { node: Node::Album { edition, .. }, .. }) => matches!(edition, Edition::Qobuz(_)),
             Some(Entry::Node { node: Node::Dir(path), .. }) => self.caps.qobuz.as_ref().is_some_and(|p| path.starts_with(p.as_str())),
             Some(Entry::Node { .. }) => false,
             _ => self.song_or_playing().is_some_and(|s| s.source().service() == Some(Service::Qobuz)),

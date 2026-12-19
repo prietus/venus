@@ -108,6 +108,8 @@ pub struct Caps {
     pub qobuz: Option<String>,
     /// Does MPD know the ids of Tidal's albums and artists?
     pub ids: bool,
+    /// Does it know the ids of Qobuz's?
+    pub qobuz_ids: bool,
 }
 
 /// The comments by which the Qobuz plugin marks its songs.
@@ -135,11 +137,35 @@ impl Caps {
         if self.ids {
             terms.push(term(ALBUM_ID, "==", ""));
         }
-        if self.qobuz.is_some() {
-            // what is from Qobuz has no id, but says so
+        if self.qobuz_ids {
+            // MPD does not even ask Qobuz then
+            terms.push(term(QOBUZ_ALBUM_ID, "==", ""));
+        } else if self.qobuz.is_some() {
+            // what is from Qobuz has no id here, but says so
             terms.extend(QOBUZ_COMMENTS.iter().map(|c| term("comment", "!=", c)));
         }
         terms
+    }
+
+    /// The groups to add to a `list album` command so that its
+    /// response tells the albums of Tidal and of Qobuz apart.
+    pub fn album_groups(&self) -> String {
+        let mut groups = String::new();
+        if self.ids {
+            groups.push_str(" group tidal_albumid");
+        }
+        if self.qobuz_ids {
+            groups.push_str(" group qobuz_albumid");
+        }
+        if self.ids || self.qobuz_ids {
+            groups.push_str(" group comment");
+        }
+        groups
+    }
+
+    /// The same for the artists in the response of `list albumartist`.
+    pub fn artist_groups(&self) -> &'static str {
+        if self.ids { " group tidal_artistid" } else { "" }
     }
 
     /// The parts of a filter which leave only what is there; `None`
@@ -147,9 +173,9 @@ impl Caps {
     pub fn scope(&self, scope: Scope) -> Option<Vec<String>> {
         match scope {
             Scope::All => Some(Vec::new()),
-            // an MPD which does not know the ids of Tidal has nothing
-            // which tells its songs apart
-            Scope::Local => self.ids.then(|| self.local()),
+            // an MPD which does not know the ids has nothing which
+            // tells its songs apart
+            Scope::Local => (self.ids || self.qobuz_ids).then(|| self.local()),
             Scope::Tidal => {
                 let mut terms: Vec<String> = self.inside(Service::Tidal).into_iter().collect();
                 if self.ids {
@@ -157,7 +183,13 @@ impl Caps {
                 }
                 (self.ids || self.tidal.is_some()).then_some(terms)
             }
-            Scope::Qobuz => self.qobuz.as_ref().map(|_| self.inside(Service::Qobuz).into_iter().collect()),
+            Scope::Qobuz => {
+                let mut terms: Vec<String> = self.inside(Service::Qobuz).into_iter().collect();
+                if self.qobuz_ids {
+                    terms.push(term(QOBUZ_ALBUM_ID, "!=", ""));
+                }
+                (self.qobuz_ids || self.qobuz.is_some()).then_some(terms)
+            }
         }
     }
 }
@@ -292,7 +324,8 @@ impl Node {
     pub fn album_command(verb: &str, artist: &str, album: &str, edition: &Edition, caps: &Caps) -> String {
         // an MPD which does not know the ids can not tell them apart
         let edition = match edition {
-            Edition::Local | Edition::Tidal(_) if !caps.ids => &Edition::Any,
+            Edition::Tidal(_) if !caps.ids => &Edition::Any,
+            Edition::Local if !caps.ids && !caps.qobuz_ids => &Edition::Any,
             edition => edition,
         };
 
@@ -303,6 +336,10 @@ impl Node {
                 terms.push(term(ALBUM_ID, "==", id));
                 terms.extend(caps.inside(Service::Tidal));
             }
+            Edition::Qobuz(id) if caps.qobuz_ids && !id.is_empty() => {
+                terms.push(term(QOBUZ_ALBUM_ID, "==", id));
+                terms.extend(caps.inside(Service::Qobuz));
+            }
             _ => {
                 terms.push(term("album", "==", album));
                 if !artist.is_empty() {
@@ -310,7 +347,7 @@ impl Node {
                 }
                 match edition {
                     Edition::Local => terms.extend(caps.local()),
-                    Edition::Qobuz => terms.extend(caps.inside(Service::Qobuz)),
+                    Edition::Qobuz(_) => terms.extend(caps.inside(Service::Qobuz)),
                     _ => {}
                 }
             }
@@ -324,6 +361,11 @@ impl Node {
 pub const ALBUM_ID: &str = "TIDAL_ALBUMID";
 pub const ARTIST_ID: &str = "TIDAL_ARTISTID";
 
+/// The same of the Qobuz plugin: the ids of the album and of its main
+/// artist.
+pub const QOBUZ_ALBUM_ID: &str = "QOBUZ_ALBUMID";
+pub const QOBUZ_ARTIST_ID: &str = "QOBUZ_ARTISTID";
+
 /// Which of the albums with the same title and artist.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Edition {
@@ -334,8 +376,10 @@ pub enum Edition {
     Local,
     /// The album with this id in Tidal.
     Tidal(String),
-    /// The one in Qobuz, which MPD knows by its title and artist only.
-    Qobuz,
+    /// The album with this id in Qobuz.  The id is empty with an MPD
+    /// which does not tell it: then the album is known by its title
+    /// and artist only.
+    Qobuz(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,6 +444,9 @@ pub struct Song {
     pub album_id: String,
     /// What Tidal calls the artists, in the order of `artists`.
     pub artist_ids: Vec<String>,
+    /// What Qobuz calls the album and its main artist, or empty.
+    pub qobuz_album_id: String,
+    pub qobuz_artist_id: String,
     /// Everything else MPD says about it, e.g. `Genre` or `Label`.
     pub tags: Vec<(String, String)>,
 }
@@ -426,6 +473,8 @@ impl Song {
             }
             ALBUM_ID => self.album_id = value.to_owned(),
             ARTIST_ID => self.artist_ids.push(value.to_owned()),
+            QOBUZ_ALBUM_ID => self.qobuz_album_id = value.to_owned(),
+            QOBUZ_ARTIST_ID => self.qobuz_artist_id = value.to_owned(),
             "Album" if self.album.is_empty() => self.album = value.to_owned(),
             "AlbumArtist" => append(&mut self.album_artist, value),
             "Track" => self.track = number(value),
@@ -487,7 +536,7 @@ impl Song {
         if !self.album_id.is_empty() {
             Edition::Tidal(self.album_id.clone())
         } else if self.source().service() == Some(Service::Qobuz) {
-            Edition::Qobuz
+            Edition::Qobuz(self.qobuz_album_id.clone())
         } else if ids && self.source() == Source::Local {
             Edition::Local
         } else {
@@ -519,6 +568,9 @@ impl Song {
         }
         if !self.album_id.is_empty() {
             return format!("tidal\u{1f}{}", self.album_id);
+        }
+        if !self.qobuz_album_id.is_empty() {
+            return format!("qobuz\u{1f}{}", self.qobuz_album_id);
         }
 
         let artist = if self.album_artist.is_empty() { &self.artist } else { &self.album_artist };
@@ -662,17 +714,14 @@ impl AlbumRef {
     }
 }
 
-/// The groups to add to a `list album` command so that its response
-/// tells the albums of Tidal apart.
-pub const ALBUM_GROUPS: &str = " group tidal_albumid group comment";
-
 /// Parses the response of `list album group albumartist group date`
-/// (with any of these groups, and with [`ALBUM_GROUPS`]).
+/// (with any of these groups, and with [`Caps::album_groups`]).
 pub fn parse_albums(pairs: &Pairs) -> Vec<AlbumRef> {
     let mut out: Vec<AlbumRef> = Vec::new();
     let (mut artist, mut date, mut comment) = (String::new(), String::new(), String::new());
     // None: MPD does not say
     let mut id: Option<String> = None;
+    let mut qobuz_id = String::new();
 
     for (key, value) in pairs {
         match key.as_str() {
@@ -680,10 +729,12 @@ pub fn parse_albums(pairs: &Pairs) -> Vec<AlbumRef> {
             "Date" => date = value.clone(),
             "Comment" => comment = value.clone(),
             ALBUM_ID => id = Some(value.clone()),
+            QOBUZ_ALBUM_ID => qobuz_id = value.clone(),
             "Album" if !value.is_empty() => {
                 let told = Source::of_comment(&comment);
                 let (edition, source) = match &id {
-                    _ if told.service() == Some(Service::Qobuz) => (Edition::Qobuz, told),
+                    _ if told.service() == Some(Service::Qobuz) => (Edition::Qobuz(qobuz_id.clone()), told),
+                    _ if !qobuz_id.is_empty() => (Edition::Qobuz(qobuz_id.clone()), Source::Qobuz),
                     None => (Edition::Any, Source::Local),
                     Some(id) if id.is_empty() => (Edition::Local, Source::Local),
                     Some(id) => (Edition::Tidal(id.clone()), if told == Source::TidalHiRes { told } else { Source::Tidal }),
@@ -1104,9 +1155,37 @@ mod tests {
         );
         // Qobuz: by title and artist, in its directory
         assert_eq!(
-            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Qobuz, &qobuz_there),
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Qobuz(String::new()), &qobuz_there),
             r#"find "((album == \"Crises\") AND (albumartist == \"Mike Oldfield\") AND (base \"Qobuz\"))""#
         );
+        // an id which this MPD does not understand is of no use
+        assert_eq!(
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Qobuz("ab12".into()), &qobuz_there),
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Qobuz(String::new()), &qobuz_there)
+        );
+
+        // an MPD which knows the ids of Qobuz: the id says it all,
+        // and the local music is found without asking Qobuz
+        let qobuz_ids = Caps { qobuz_ids: true, ..qobuz_there.clone() };
+        assert_eq!(
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Qobuz("ab12".into()), &qobuz_ids),
+            r#"find "((QOBUZ_ALBUMID == \"ab12\") AND (base \"Qobuz\"))""#
+        );
+        assert_eq!(
+            Node::album_command("find", "", "Crises", &Edition::Local, &qobuz_ids),
+            r#"find "((album == \"Crises\") AND (TIDAL_ALBUMID == \"\") AND (QOBUZ_ALBUMID == \"\"))""#
+        );
+        assert_eq!(
+            local.songs_command(9, &qobuz_ids),
+            r#"search "((any contains \"tubular\") AND (TIDAL_ALBUMID == \"\") AND (QOBUZ_ALBUMID == \"\"))" window 0:9"#
+        );
+        assert_eq!(
+            qobuz.songs_command(9, &qobuz_ids),
+            r#"search "((any contains \"tubular\") AND (base \"Qobuz\") AND (QOBUZ_ALBUMID != \"\"))" window 0:9"#
+        );
+        assert_eq!(qobuz_ids.album_groups(), " group tidal_albumid group qobuz_albumid group comment");
+        assert_eq!(ids.album_groups(), " group tidal_albumid group comment");
+        assert_eq!((plain.album_groups().as_str(), plain.artist_groups()), ("", ""));
         assert_eq!(
             Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Local, &qobuz_there),
             r#"find "((album == \"Crises\") AND (albumartist == \"Mike Oldfield\") AND (TIDAL_ALBUMID == \"\") AND (comment != \"QOBUZ\") AND (comment != \"QOBUZ HI-RES\"))""#
@@ -1118,7 +1197,16 @@ mod tests {
         // a song as the Qobuz plugin gives it, and one which was only queued
         let song = parse_entries(&pairs("file: qobuz://track/49627892\nTitle: Starless\nAlbum: Red\nAlbumArtist: King Crimson\nComment: QOBUZ HI-RES"), "");
         let song = song[0].song().unwrap();
-        assert_eq!((song.source(), song.edition(true), song.tidal_id()), (Source::QobuzHiRes, Edition::Qobuz, None));
+        assert_eq!((song.source(), song.edition(true), song.tidal_id()), (Source::QobuzHiRes, Edition::Qobuz(String::new()), None));
+        // with the ids of an MPD which tells them
+        let song = parse_entries(
+            &pairs("file: qobuz://track/49627892\nAlbum: Red\nAlbumArtist: King Crimson\nComment: QOBUZ\nQOBUZ_ALBUMID: ab12\nQOBUZ_ARTISTID: 77"),
+            "",
+        );
+        let song = song[0].song().unwrap();
+        assert_eq!((song.edition(true), song.qobuz_artist_id.as_str()), (Edition::Qobuz("ab12".into()), "77"));
+        assert_eq!(song.cover_key(), "qobuz\u{1f}ab12");
+        assert!(song.album_id.is_empty() && song.main_artist_id().is_empty());
         let bare = Song { uri: "qobuz://track/1".into(), ..Song::default() };
         assert_eq!((bare.source(), bare.source().name(), bare.source().hires()), (Source::Qobuz, "Qobuz", false));
         assert_eq!(Song { uri: "tidal://track/1".into(), ..Song::default() }.source(), Source::Tidal);
@@ -1137,9 +1225,27 @@ mod tests {
             told,
             [
                 ("Red", &Edition::Local, Source::Local),
-                ("Red", &Edition::Qobuz, Source::QobuzHiRes),
-                ("USA", &Edition::Qobuz, Source::Qobuz),
+                ("Red", &Edition::Qobuz(String::new()), Source::QobuzHiRes),
+                ("USA", &Edition::Qobuz(String::new()), Source::Qobuz),
                 ("Red", &Edition::Tidal("5".into()), Source::Tidal),
+            ]
+        );
+
+        // with ids, each edition in Qobuz is an album of its own
+        let albums = parse_albums(&pairs(
+            "Comment: \nQOBUZ_ALBUMID: \nTIDAL_ALBUMID: \nDate: 1974\nAlbum: Red\n\
+             Comment: QOBUZ\nQOBUZ_ALBUMID: a1\nTIDAL_ALBUMID: \nDate: 1974\nAlbum: Red\n\
+             Comment: QOBUZ HI-RES\nQOBUZ_ALBUMID: b2\nTIDAL_ALBUMID: \nDate: 1974\nAlbum: Red\n\
+             Comment: TIDAL\nQOBUZ_ALBUMID: \nTIDAL_ALBUMID: 5\nDate: 1974\nAlbum: Red",
+        ));
+        let told: Vec<(&Edition, Source)> = albums.iter().map(|a| (&a.edition, a.source)).collect();
+        assert_eq!(
+            told,
+            [
+                (&Edition::Local, Source::Local),
+                (&Edition::Qobuz("a1".into()), Source::Qobuz),
+                (&Edition::Qobuz("b2".into()), Source::QobuzHiRes),
+                (&Edition::Tidal("5".into()), Source::Tidal),
             ]
         );
     }

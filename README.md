@@ -139,12 +139,14 @@ do not come through it, so they are missing or approximate here:
   gets: the lines `audio` and `bitperfect` of `outputs` in the MPD
   with Tidal and Qobuz.  Without them nothing is claimed, and "To the
   DAC" is the format of the song as MPD plays it.
-- Qobuz: MPD does not tell the ids of its albums and artists, so
-  venus knows them by artist and title: two editions with the same
-  title are shown as one album.  MPD still asks Qobuz when only the
-  local music is wanted (and then leaves out what Qobuz answers), so
-  opening a local album can take a few seconds the first time.  The
-  favorites in Qobuz are shown, but can not be changed.
+- An MPD which does not tell the Qobuz ids of albums and artists (the
+  tags `QOBUZ_ALBUMID` and `QOBUZ_ARTISTID`) knows the albums of Qobuz
+  by artist and title only: two editions with the same title are shown
+  as one album, and an artist has no compilations, live albums and
+  singles from Qobuz.  Such an MPD also asks Qobuz when only the local
+  music is wanted (and then leaves out what Qobuz answers), so opening
+  a local album can take a few seconds the first time.
+- The favorites in Qobuz are shown, but can not be changed.
 - Tidal's reviews, biographies, credits and lyrics; Info uses
   MusicBrainz and Wikipedia instead, Lyrics uses lrclib.net.
 
