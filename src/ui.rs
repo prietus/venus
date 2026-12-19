@@ -907,6 +907,11 @@ fn heading(text: &str) -> Line<'static> {
     Line::styled(text.to_owned(), accent().add_modifier(Modifier::BOLD))
 }
 
+/// What went wrong with a lookup, and that it is tried again.
+fn failed(message: String) -> [Line<'static>; 2] {
+    [Line::styled(message, red()), Line::styled("venus asks again in a while; R asks now", dim())]
+}
+
 fn facts(lines: &mut Vec<Line<'static>>, facts: &[(String, String)]) {
     let w = facts.iter().map(|(name, _)| width(name)).max().unwrap_or(0) as usize + 2;
     for (name, value) in facts {
@@ -1002,7 +1007,7 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
         match app.album_info(&key) {
             Found::Loading => lines.push(waiting("MusicBrainz")),
             Found::Missing => lines.push(Line::styled("MusicBrainz does not know this album", dim())),
-            Found::Failed(message) => lines.push(Line::styled(message, red())),
+            Found::Failed(message) => lines.extend(failed(message)),
             Found::Ready(found) => {
                 facts(&mut lines, &found.facts);
                 if !found.credits.is_empty() {
@@ -1020,7 +1025,7 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
         match app.artist_info(&key) {
             Found::Loading => lines.push(waiting("MusicBrainz and Wikipedia")),
             Found::Missing => lines.push(Line::styled("MusicBrainz does not know this artist", dim())),
-            Found::Failed(message) => lines.push(Line::styled(message, red())),
+            Found::Failed(message) => lines.extend(failed(message)),
             Found::Ready(found) => {
                 facts(&mut lines, &found.facts);
                 if !found.bio.is_empty() {

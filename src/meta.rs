@@ -9,6 +9,10 @@ use serde_json::Value;
 
 const MB: &str = "https://musicbrainz.org/ws/2";
 
+/// MusicBrainz has no keys: it wants to know which program asks and
+/// where to complain about it.
+const USER_AGENT: &str = concat!("venus/", env!("CARGO_PKG_VERSION"), " ( ", env!("CARGO_PKG_REPOSITORY"), " )");
+
 /// MusicBrainz allows one request per second.
 static LAST_MB: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -30,14 +34,21 @@ pub struct ArtistInfo {
 fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
-        .user_agent(concat!("venus/", env!("CARGO_PKG_VERSION"), " (terminal MPD client)"))
+        .user_agent(USER_AGENT)
         .http_status_as_error(false)
         .build();
     ureq::Agent::new_with_config(config)
 }
 
-/// The status and the text of the response.
-fn fetch(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Result<(u16, String), String> {
+/// What a server answered: its status, its text, and how long it
+/// asks to wait before the next try.
+struct Answer {
+    status: u16,
+    text: String,
+    retry_after: Option<Duration>,
+}
+
+fn fetch(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Result<Answer, String> {
     let host = url.split('/').nth(2).unwrap_or(url).to_owned();
     let mut request = agent.get(url);
     for (key, value) in query {
@@ -45,8 +56,9 @@ fn fetch(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Result<(u16,
     }
 
     let mut response = request.call().map_err(|e| format!("{host}: {e}"))?;
+    let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok()).map(Duration::from_secs);
     let text = response.body_mut().read_to_string().map_err(|e| format!("{host}: {e}"))?;
-    Ok((response.status().as_u16(), text))
+    Ok(Answer { status: response.status().as_u16(), text, retry_after })
 }
 
 fn parse(url: &str, status: u16, text: &str) -> Result<Option<Value>, String> {
@@ -54,13 +66,29 @@ fn parse(url: &str, status: u16, text: &str) -> Result<Option<Value>, String> {
     match status {
         200 => serde_json::from_str(text).map(Some).map_err(|e| format!("{host}: {e}")),
         400 | 404 => Ok(None),
+        // this is not about us: the server has too much to do
+        429 | 503 => Err(format!("{host} is busy right now (HTTP status {status})")),
+        500..=599 => Err(format!("{host} has a problem of its own (HTTP status {status})")),
         _ => Err(format!("{host}: HTTP status {status}")),
     }
 }
 
+/// Is this the status of a server which may answer the next time?
+fn passing(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// How long to wait before trying again, after this number of tries:
+/// longer each time, and never less than the server asks for.
+fn patience(tries: usize, asked: Option<Duration>) -> Option<Duration> {
+    const WAITS: [u64; 5] = [1500, 3000, 5000, 8000, 8000];
+    let wait = Duration::from_millis(*WAITS.get(tries.checked_sub(1)?)?);
+    Some(wait.max(asked.unwrap_or_default().min(Duration::from_secs(15))))
+}
+
 fn get(agent: &ureq::Agent, url: &str, query: &[(&str, &str)]) -> Result<Option<Value>, String> {
-    let (status, text) = fetch(agent, url, query)?;
-    parse(url, status, &text)
+    let answer = fetch(agent, url, query)?;
+    parse(url, answer.status, &answer.text)
 }
 
 fn musicbrainz(agent: &ureq::Agent, path: &str, query: &[(&str, &str)]) -> Result<Option<Value>, String> {
@@ -78,14 +106,17 @@ fn musicbrainz(agent: &ureq::Agent, path: &str, query: &[(&str, &str)]) -> Resul
             *last = Some(Instant::now());
         }
 
-        let (status, text) = fetch(agent, &url, &query)?;
+        let answer = fetch(agent, &url, &query)?;
         tries += 1;
-        // "too many requests", also when others ask too much
-        if status == 503 && tries < 4 {
-            std::thread::sleep(Duration::from_millis(1500));
+        // "too many requests", also when others ask too much: its
+        // search is busy for everybody quite often
+        if passing(answer.status)
+            && let Some(wait) = patience(tries, answer.retry_after)
+        {
+            std::thread::sleep(wait);
             continue;
         }
-        return parse(&url, status, &text);
+        return parse(&url, answer.status, &answer.text);
     }
 }
 
@@ -318,6 +349,41 @@ pub fn language() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_servers() {
+        assert_eq!(USER_AGENT, format!("venus/{} ( https://github.com/prietus/venus )", env!("CARGO_PKG_VERSION")));
+
+        let url = "https://musicbrainz.org/ws/2/release";
+        assert_eq!(parse(url, 200, "{\"a\":1}").unwrap().unwrap()["a"], 1);
+        assert_eq!(parse(url, 404, "").unwrap(), None);
+        assert_eq!(parse(url, 503, "").unwrap_err(), "musicbrainz.org is busy right now (HTTP status 503)");
+        assert_eq!(parse(url, 500, "").unwrap_err(), "musicbrainz.org has a problem of its own (HTTP status 500)");
+        assert_eq!(parse(url, 403, "").unwrap_err(), "musicbrainz.org: HTTP status 403");
+
+        assert!(passing(503) && passing(500) && passing(429) && !passing(404) && !passing(403) && !passing(200));
+
+        // longer each time, never less than the server asks for, and
+        // not for ever
+        let ms = |tries, asked: Option<u64>| patience(tries, asked.map(Duration::from_secs)).map(|d| d.as_millis());
+        assert_eq!(ms(1, None), Some(1500));
+        assert_eq!(ms(1, Some(1)), Some(1500));
+        assert_eq!(ms(2, Some(4)), Some(4000));
+        assert_eq!(ms(3, Some(3600)), Some(15000));
+        assert_eq!(ms(5, None), Some(8000));
+        assert_eq!(ms(6, None), None);
+        assert_eq!(ms(0, None), None);
+    }
+
+    /// Asks the real MusicBrainz: `cargo test live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live() {
+        let start = Instant::now();
+        let found = album("Fleetwood Mac", "Rumours", None);
+        println!("{:.1} s: {found:?}", start.elapsed().as_secs_f32());
+        assert!(found.is_ok_and(|album| album.is_some_and(|album| !album.facts.is_empty())));
+    }
 
     #[test]
     fn helpers() {

@@ -107,6 +107,17 @@ pub enum Found<T> {
     Failed(String),
 }
 
+/// How long to wait before asking again for what could not be looked
+/// up, after this number of failures in a row.
+fn info_patience(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 30,
+        2 => 60,
+        3 => 120,
+        _ => 300,
+    })
+}
+
 /// By a key; `None` while loading.
 type Lookups<T> = HashMap<String, Option<Result<Option<Arc<T>>, String>>>;
 
@@ -209,6 +220,9 @@ pub struct App {
     lyrics: Lookups<Lyrics>,
     album_info: Lookups<AlbumInfo>,
     artist_info: Lookups<ArtistInfo>,
+    /// For what could not be looked up: how often in a row, and when
+    /// to ask again.
+    info_retry: HashMap<String, (u32, Instant)>,
     pinned: Option<Song>,
     pub info_scroll: u16,
     lang: String,
@@ -306,6 +320,7 @@ impl App {
             lyrics: HashMap::new(),
             album_info: HashMap::new(),
             artist_info: HashMap::new(),
+            info_retry: HashMap::new(),
             pinned: None,
             info_scroll: 0,
             lang: crate::meta::language(),
@@ -749,6 +764,22 @@ impl App {
     }
 
     /// Asks MusicBrainz and Wikipedia about the album and the artist,
+    /// Is it time to ask again for what failed?
+    fn info_due(&self, slot: &str) -> bool {
+        self.info_retry.get(slot).is_none_or(|(_, at)| Instant::now() >= *at)
+    }
+
+    /// Keeps count of the lookups which fail, to ask again later.
+    fn info_done(&mut self, slot: String, failed: bool) {
+        if failed {
+            let entry = self.info_retry.entry(slot).or_insert((0, Instant::now()));
+            entry.0 += 1;
+            entry.1 = Instant::now() + info_patience(entry.0);
+        } else {
+            self.info_retry.remove(&slot);
+        }
+    }
+
     /// but only while the Info tab is open.
     fn load_info(&mut self) {
         if self.tab != Tab::Info {
@@ -758,6 +789,21 @@ impl App {
             return;
         };
         let song = subject.song.clone();
+
+        // what failed is asked again after a while: MusicBrainz is
+        // busy quite often, and not for long
+        if let Some(key) = subject.album_key().filter(|k| matches!(self.album_info.get(k), Some(Some(Err(_)))))
+            && self.info_due(&format!("album\t{key}"))
+        {
+            self.album_info.remove(&key);
+            self.dirty = true;
+        }
+        if let Some(key) = subject.artist_key().filter(|k| matches!(self.artist_info.get(k), Some(Some(Err(_)))))
+            && self.info_due(&format!("artist\t{key}"))
+        {
+            self.artist_info.remove(&key);
+            self.dirty = true;
+        }
 
         if let Some(key) = subject.album_key().filter(|k| !self.album_info.contains_key(k)) {
             self.album_info.insert(key.clone(), None);
@@ -1001,9 +1047,11 @@ impl App {
                 self.lyrics.insert(uri, Some(result.map(|found| found.map(Arc::new))));
             }
             Event::AlbumInfo(key, result) => {
+                self.info_done(format!("album\t{key}"), result.is_err());
                 self.album_info.insert(key, Some(result.map(|found| found.map(Arc::new))));
             }
             Event::ArtistInfo(key, result) => {
+                self.info_done(format!("artist\t{key}"), result.is_err());
                 self.artist_info.insert(key, Some(result.map(|found| found.map(Arc::new))));
             }
         }
@@ -2053,6 +2101,7 @@ impl App {
         self.lyrics.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
         self.album_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
         self.artist_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
+        self.info_retry.clear();
         self.server_wanted = true;
         self.favorites_wanted = true;
         self.ctl(Ctl::Queue);
