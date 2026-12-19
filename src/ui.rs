@@ -723,6 +723,26 @@ fn progress(status: &Status, max: u16) -> Vec<Span<'static>> {
     ]
 }
 
+/// What is played and what becomes of it on the way to the DAC, as
+/// rows of a table; a value is empty where MPD does not tell.
+fn signal(status: &Status) -> [(&'static str, String); 3] {
+    let device = status.device_audio();
+    [
+        ("Decoded as", if device.is_empty() { String::new() } else { fmt_audio(&status.audio) }),
+        // an MPD which does not tell what the device gets: what it
+        // plays is the best guess
+        ("To the DAC", fmt_audio(if device.is_empty() { &status.audio } else { device })),
+        (
+            "Bit-perfect",
+            match status.bit_perfect() {
+                Some(true) => "yes".to_owned(),
+                Some(false) => "no".to_owned(),
+                None => String::new(),
+            },
+        ),
+    ]
+}
+
 /// Where the song comes from and what the DAC gets.
 fn quality(song: &Song, status: &Status) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
@@ -735,8 +755,13 @@ fn quality(song: &Song, status: &Status) -> Vec<Span<'static>> {
     if !audio.is_empty() {
         spans.push(Span::raw(format!("{audio}  ")));
     }
+    // only where MPD says so: it alone knows what the device gets
+    if status.bit_perfect() == Some(true) {
+        spans.push(Span::styled("✓\u{a0}bit-perfect  ", Style::new().fg(Color::Green)));
+    }
     if status.bitrate > 0 {
-        spans.push(Span::styled(format!("{} kbit/s  ", status.bitrate), dim()));
+        // kept in one piece where the line is wrapped
+        spans.push(Span::styled(format!("{}\u{a0}kbit/s  ", status.bitrate), dim()));
     }
     spans
 }
@@ -956,7 +981,9 @@ fn tags(app: &App, song: &Song, playing: bool) -> Vec<Line<'static>> {
     );
     row("File format", fmt_audio(&song.format));
     if let Some(status) = app.status.as_ref().filter(|_| playing) {
-        row("To the DAC", fmt_audio(&status.audio));
+        for (name, value) in signal(status) {
+            row(name, value);
+        }
         row("Bit rate", if status.bitrate > 0 { format!("{} kbit/s", status.bitrate) } else { String::new() });
     }
     if app.is_favorite(&song.uri) {
@@ -1130,7 +1157,7 @@ fn server(f: &mut Frame, area: Rect, app: &mut App) {
         rows.push(("Meter".to_owned(), format!("{} from {}", meter.kind().title(), meter.source.label())));
     }
     if let Some(status) = app.status.as_ref().filter(|s| !s.audio.is_empty()) {
-        rows.push(("To the DAC".to_owned(), fmt_audio(&status.audio)));
+        rows.extend(signal(status).into_iter().map(|(name, value)| (name.to_owned(), value)).filter(|(_, value)| !value.is_empty()));
     }
     facts(&mut lines, &rows);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), right);

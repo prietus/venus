@@ -605,6 +605,9 @@ pub struct Status {
     pub crossfade: u32,
     pub updating: bool,
     pub error: String,
+    /// The outputs as they were with this status: what each device
+    /// is getting, where MPD tells.
+    pub outputs: Vec<Output>,
     fetched: Instant,
 }
 
@@ -633,8 +636,26 @@ impl Status {
             crossfade: get("xfade").and_then(|v| v.parse().ok()).unwrap_or(0),
             updating: get("updating_db").is_some(),
             error: get("error").unwrap_or_default().to_owned(),
+            outputs: Vec::new(),
             fetched: Instant::now(),
         }
+    }
+
+    /// Does a device get the samples of the song as its decoder made
+    /// them?  `None` where MPD does not tell, or no output is open.
+    pub fn bit_perfect(&self) -> Option<bool> {
+        let told: Vec<bool> = self.outputs.iter().filter(|o| o.enabled).filter_map(|o| o.bit_perfect).collect();
+        // a pipe for a meter next to the DAC is never bit-perfect,
+        // and need not be
+        (!told.is_empty()).then(|| told.contains(&true))
+    }
+
+    /// The format in which the device gets the audio: that of the
+    /// one which gets it untouched, else of the first which is open.
+    /// Empty where MPD does not tell.
+    pub fn device_audio(&self) -> &str {
+        let open = || self.outputs.iter().filter(|o| o.enabled && !o.audio.is_empty());
+        open().find(|o| o.bit_perfect == Some(true)).or_else(|| open().next()).map_or("", |o| o.audio.as_str())
     }
 
     /// The position in the song right now.
@@ -647,12 +668,17 @@ impl Status {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub id: u32,
     pub name: String,
     pub plugin: String,
     pub enabled: bool,
+    /// The format in which the device gets the audio; empty if the
+    /// output is not open or MPD does not tell.
+    pub audio: String,
+    /// What MPD says about the way to the device, if it says.
+    pub bit_perfect: Option<bool>,
 }
 
 /// What the server is and can do.
@@ -667,10 +693,12 @@ pub fn parse_outputs(pairs: &Pairs) -> Vec<Output> {
     let mut out: Vec<Output> = Vec::new();
     for (key, value) in pairs {
         match (key.as_str(), out.last_mut()) {
-            ("outputid", _) => out.push(Output { id: value.parse().unwrap_or(0), name: String::new(), plugin: String::new(), enabled: false }),
+            ("outputid", _) => out.push(Output { id: value.parse().unwrap_or(0), ..Output::default() }),
             ("outputname", Some(o)) => o.name = value.clone(),
             ("plugin", Some(o)) => o.plugin = value.clone(),
             ("outputenabled", Some(o)) => o.enabled = value == "1",
+            ("audio", Some(o)) => o.audio = value.clone(),
+            ("bitperfect", Some(o)) => o.bit_perfect = Some(value == "1"),
             _ => {}
         }
     }
@@ -737,6 +765,40 @@ pub fn lsinfo(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_device_gets() {
+        // an MPD which tells: the DAC untouched, and a pipe for a meter
+        let mut status = Status::parse(&pairs("state: play\naudio: 96000:24:2"));
+        status.outputs = parse_outputs(&pairs(
+            "outputid: 0\noutputname: DAC\nplugin: alsa\noutputenabled: 1\nattribute: dop=0\naudio: 96000:32:2\nbitperfect: 1\n\
+             outputid: 1\noutputname: VU meter\nplugin: fifo\noutputenabled: 1\naudio: 44100:16:2\nbitperfect: 0",
+        ));
+        assert_eq!(status.outputs.len(), 2);
+        assert_eq!((status.outputs[0].name.as_str(), status.outputs[0].audio.as_str(), status.outputs[0].bit_perfect), ("DAC", "96000:32:2", Some(true)));
+        assert_eq!(status.bit_perfect(), Some(true));
+        assert_eq!(status.device_audio(), "96000:32:2");
+
+        // the DAC resamples: the first open output is what is shown
+        status.outputs[0].bit_perfect = Some(false);
+        status.outputs[0].audio = "48000:16:2".to_owned();
+        assert_eq!(status.bit_perfect(), Some(false));
+        assert_eq!(status.device_audio(), "48000:16:2");
+
+        // an output which is switched off does not count
+        status.outputs[0].bit_perfect = Some(true);
+        status.outputs[0].enabled = false;
+        assert_eq!(status.bit_perfect(), Some(false));
+        assert_eq!(status.device_audio(), "44100:16:2");
+
+        // an MPD which does not tell, or an output which is not open
+        status.outputs = parse_outputs(&pairs("outputid: 0\noutputname: DAC\nplugin: alsa\noutputenabled: 1\nattribute: dop=0"));
+        assert_eq!(status.outputs[0].bit_perfect, None);
+        assert_eq!(status.bit_perfect(), None);
+        assert_eq!(status.device_audio(), "");
+        status.outputs.clear();
+        assert_eq!(status.bit_perfect(), None);
+    }
 
     fn pairs(text: &str) -> Pairs {
         text.lines()

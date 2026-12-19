@@ -187,6 +187,9 @@ pub struct App {
     pub status: Option<Status>,
     pub current: Option<Song>,
     last_sync: Instant,
+    /// When to ask for the status once more: an output opens a moment
+    /// after MPD tells that the song has changed.
+    resync: Option<Instant>,
 
     favorites: Option<Vec<String>>,
     favorite_set: HashSet<String>,
@@ -301,6 +304,7 @@ impl App {
             status: None,
             current: None,
             last_sync: Instant::now(),
+            resync: None,
             favorites: None,
             favorite_set: HashSet::new(),
             favorites_wanted: true,
@@ -1009,6 +1013,7 @@ impl App {
                         }
                         "playlist" => self.ctl(Ctl::Queue),
                         "output" | "options" => self.server_wanted = true,
+                        "player" => self.resync = Some(Instant::now() + Duration::from_millis(1200)),
                         _ => {}
                     }
                 }
@@ -1129,6 +1134,11 @@ impl App {
                     self.dirty = true;
                 }
             }
+        }
+
+        if self.resync.is_some_and(|at| Instant::now() >= at) {
+            self.resync = None;
+            self.ctl(Ctl::Status);
         }
 
         // the clock of this computer is not the one of the DAC

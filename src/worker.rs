@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::lyrics::Lyrics;
 use crate::meta::{AlbumInfo, ArtistInfo};
 use crate::model::{
-    ALBUM_GROUPS, ALBUM_ID, ARTIST_ID, AlbumRef, Edition, Entry, Node, Query, Scope, Server, Song, Source, Status, lsinfo, parse_albums,
+    ALBUM_GROUPS, ALBUM_ID, ARTIST_ID, AlbumRef, Edition, Entry, Node, PlayState, Query, Scope, Server, Song, Source, Status, lsinfo, parse_albums,
     parse_artists, parse_entries, parse_outputs, tidal_segment,
 };
 use crate::mpd::{Conn, Error, Response, Target, all_of, filter, quote, term};
@@ -429,7 +429,11 @@ pub async fn browse(id: usize, target: Target, mut jobs: UnboundedReceiver<Job>,
 }
 
 async fn status(conn: &mut Conn) -> Result<(Status, Option<Song>), Error> {
-    let status = Status::parse(&conn.run("status").await?.pairs);
+    let mut status = Status::parse(&conn.run("status").await?.pairs);
+    // with what each device is getting, where MPD tells
+    if status.state != PlayState::Stop {
+        status.outputs = soft(conn.run("outputs").await)?.map(|r| parse_outputs(&r.pairs)).unwrap_or_default();
+    }
     let song = parse_entries(&conn.run("currentsong").await?.pairs, "")
         .into_iter()
         .find_map(|e| e.song().cloned());

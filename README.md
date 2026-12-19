@@ -43,6 +43,10 @@ offers.  With a plain MPD, everything except Tidal works as well.
   name begins with `Tidal: `).  `S` saves the queue, `Z` shuffles it.
 - Covers with the Kitty graphics protocol, Sixel, the iTerm2 protocol
   or Unicode half blocks.
+- `✓ bit-perfect` next to the format of what is playing, when the DAC
+  gets the samples of the song untouched.  Only MPD knows that, so it
+  shows only with an MPD which tells (see below); Info and Server show
+  the format in which the song is decoded and the one the DAC gets.
 - Meters (`v`, `V`): needles, crossed needles, loudness history,
   spectrum, stereo image, levels.  MPD must have a `fifo` output; see
   below.
@@ -122,6 +126,10 @@ do not come through it, so they are missing or approximate here:
 - Without the command `tidalfavorite`, only songs can be favorites;
   without `tidalid`, the albums, artists and mixes in the directories
   of Tidal (e.g. in Home) can not.
+- Whether playback is bit-perfect, and the format the device really
+  gets: the lines `audio` and `bitperfect` of `outputs` in the MPD
+  branch with Tidal.  Without them nothing is claimed, and "To the
+  DAC" is the format of the song as MPD plays it.
 - Tidal's reviews, biographies, credits and lyrics; Info uses
   MusicBrainz and Wikipedia instead, Lyrics uses lrclib.net.
 
