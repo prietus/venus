@@ -1,5 +1,5 @@
 //! venus: a terminal client for MPD in tabs, with cover art, metadata
-//! and everything the MPD branch with Tidal offers.
+//! and everything the MPD with Tidal and Qobuz offers.
 
 mod app;
 mod gfx;

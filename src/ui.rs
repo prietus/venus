@@ -12,7 +12,7 @@ use ratatui_image::Image;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Confirm, Found, Input, Mode, ServerRow, Tab, View};
-use crate::model::{Entry, Node, PlayState, Query, Scope, Song, Source, Status, fmt_audio, fmt_long, fmt_time};
+use crate::model::{Entry, Node, PlayState, Query, Scope, Service, Song, Source, Status, fmt_audio, fmt_long, fmt_time};
 
 pub(crate) const ACCENT: Color = Color::Cyan;
 const HIRES: Color = Color::Yellow;
@@ -102,7 +102,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Help => help(f, app),
         Mode::Pick { uris, sel } => pick(f, app, uris.len(), *sel),
-        Mode::Form { query, field } => form(f, query, *field),
+        Mode::Form { query, field } => form(f, query, *field, &app.scopes()),
         _ => {}
     }
 
@@ -125,18 +125,21 @@ fn tabs(f: &mut Frame, area: Rect, app: &App) {
     let room = area.width.saturating_sub(right_width + 3);
 
     // all names if they fit, else only the one of this tab
-    let full: u16 = Tab::ALL.iter().map(|t| width(t.title()) + 4).sum();
+    let tabs = app.tabs();
+    let full: u16 = tabs.iter().map(|t| width(t.title()) + 4).sum();
     let mut spans = vec![Span::raw(" ")];
-    for tab in Tab::ALL {
+    for tab in tabs {
         let active = tab == app.tab;
-        let missing = tab == Tab::Tidal && !app.has_tidal() && !app.looking_for_tidal();
+        // with Tidal and Qobuz there are more tabs than keys
+        let key = app.tab_key(tab).unwrap_or('·');
+        let missing = tab.service().is_some_and(|s| !app.has_library(s) && !app.looking_for(s));
         if active {
-            spans.push(Span::styled(format!(" {} {} ", tab.key(), tab.title()), Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)));
+            spans.push(Span::styled(format!(" {key} {} ", tab.title()), Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)));
         } else if full <= room {
-            spans.push(Span::styled(format!(" {} ", tab.key()), accent()));
+            spans.push(Span::styled(format!(" {key} "), accent()));
             spans.push(Span::styled(format!("{} ", tab.title()), if missing { dim() } else { Style::new() }));
         } else {
-            spans.push(Span::styled(format!(" {} ", tab.key()), dim()));
+            spans.push(Span::styled(format!(" {key} "), dim()));
         }
     }
 
@@ -150,10 +153,16 @@ fn tabs(f: &mut Frame, area: Rect, app: &App) {
 /// A tab which shows a list and, next to it, what the cursor is on.
 fn browse(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(node) = app.node().cloned() else {
-        let text = if app.looking_for_tidal() || !app.online {
-            format!("{} looking for the Tidal library", spinner(app))
+        // the tab of a service whose library is not among the directories
+        let service = app.tab.service().unwrap_or(Service::Tidal);
+        let name = service.name();
+        let text = if app.looking_for(service) || !app.online {
+            format!("{} looking for the {name} library", spinner(app))
         } else {
-            "This MPD has no Tidal library.  See contrib/tidal in the MPD branch with Tidal.".to_owned()
+            let lower = name.to_lowercase();
+            format!(
+                "MPD plays {name}, but shows no {name} library: its database needs \"{lower}_directory\".  See contrib/{lower} in prietus/mpd-streaming."
+            )
         };
         f.render_widget(Line::styled(text, dim()), Rect::new(area.x + 2, area.y, area.width.saturating_sub(2), 1));
         return;
@@ -305,10 +314,8 @@ fn list(buf: &mut Buffer, area: Rect, app: &App, node: &Node, entries: &Arc<Vec<
                 if app.is_favorite_node(target) {
                     right.push(Span::styled("♥ ", paint(Style::new().fg(HEART))));
                 }
-                match badge {
-                    Source::TidalHiRes => right.push(Span::styled("◆ ", paint(Style::new().fg(HIRES)))),
-                    Source::Tidal => right.push(Span::styled("◆ ", paint(accent()))),
-                    Source::Local => {}
+                if let Some((glyph, style)) = mark(*badge) {
+                    right.push(Span::styled(format!("{glyph} "), paint(style)));
                 }
                 if !note.is_empty() {
                     right.push(Span::styled(format!("{note} "), paint(dim())));
@@ -380,10 +387,8 @@ fn song_row(app: &App, song: &Song, rows: Rows, playing: bool, plain: bool, w: u
     if app.is_favorite(&song.uri) {
         right.push(Span::styled("♥ ", paint(Style::new().fg(HEART))));
     }
-    match song.source() {
-        Source::TidalHiRes => right.push(Span::styled("◆ ", paint(Style::new().fg(HIRES)))),
-        Source::Tidal => right.push(Span::styled("◆ ", paint(accent()))),
-        Source::Local => {}
+    if let Some((glyph, style)) = mark(song.source()) {
+        right.push(Span::styled(format!("{glyph} "), paint(style)));
     }
     if let Some(duration) = song.duration {
         right.push(Span::styled(format!("{:>5} ", fmt_time(duration)), paint(dim())));
@@ -492,12 +497,25 @@ fn preview(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+/// The mark of what is from a streaming service: a shape for the
+/// service, in another color if it is better than CD quality.
+fn mark(source: Source) -> Option<(&'static str, Style)> {
+    let glyph = match source.service()? {
+        Service::Tidal => "◆",
+        Service::Qobuz => "●",
+    };
+    Some((glyph, if source.hires() { Style::new().fg(HIRES) } else { accent() }))
+}
+
+/// `◆ TIDAL HI-RES`
+fn source_tag(source: Source) -> Option<(String, Style)> {
+    let (glyph, style) = mark(source)?;
+    let quality = if source.hires() { " HI-RES" } else { "" };
+    Some((format!("{glyph} {}{quality}", source.name().to_uppercase()), style))
+}
+
 fn source_line(source: Source) -> Option<Line<'static>> {
-    match source {
-        Source::TidalHiRes => Some(Line::styled("◆ TIDAL HI-RES", Style::new().fg(HIRES))),
-        Source::Tidal => Some(Line::styled("◆ TIDAL", accent())),
-        Source::Local => None,
-    }
+    source_tag(source).map(|(text, style)| Line::styled(text, style))
 }
 
 /// A few lines about a list: for an album its artist, year, length
@@ -564,7 +582,7 @@ fn summary(label: &str, node: &Node, entries: &[Entry]) -> Vec<Line<'static>> {
     }
 
     // the best quality in which any of it is available
-    let source = if songs.iter().any(|s| s.source() == Source::TidalHiRes) { Source::TidalHiRes } else { first.source() };
+    let source = songs.iter().map(|s| s.source()).find(|s| s.hires()).unwrap_or(first.source());
     match source_line(source) {
         Some(line) => lines.push(line),
         None => {
@@ -606,11 +624,8 @@ fn details(app: &App, song: &Song) -> Vec<Line<'static>> {
     field(&mut lines, "Length", song.duration.map(fmt_time).unwrap_or_default(), Style::new());
     field(&mut lines, "Genre", song.tag("Genre").unwrap_or_default().to_owned(), Style::new());
     field(&mut lines, "Composer", song.tag("Composer").unwrap_or_default().to_owned(), Style::new());
-    match song.source() {
-        Source::TidalHiRes => field(&mut lines, "Source", "◆ TIDAL HI-RES".into(), Style::new().fg(HIRES)),
-        Source::Tidal => field(&mut lines, "Source", "◆ TIDAL".into(), accent()),
-        Source::Local => field(&mut lines, "Source", "Local".into(), Style::new()),
-    }
+    let (source, style) = source_tag(song.source()).unwrap_or(("Local".to_owned(), Style::new()));
+    field(&mut lines, "Source", source, style);
     field(&mut lines, "Format", fmt_audio(&song.format), Style::new());
     if app.is_favorite(&song.uri) {
         field(&mut lines, "", "♥ favorite".into(), Style::new().fg(HEART));
@@ -746,10 +761,8 @@ fn signal(status: &Status) -> [(&'static str, String); 3] {
 /// Where the song comes from and what the DAC gets.
 fn quality(song: &Song, status: &Status) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    match song.source() {
-        Source::TidalHiRes => spans.push(Span::styled("◆ TIDAL HI-RES  ", Style::new().fg(HIRES))),
-        Source::Tidal => spans.push(Span::styled("◆ TIDAL  ", accent())),
-        Source::Local => {}
+    if let Some((text, style)) = source_tag(song.source()) {
+        spans.push(Span::styled(format!("{text}  "), style));
     }
     let audio = fmt_audio(&status.audio);
     if !audio.is_empty() {
@@ -973,11 +986,7 @@ fn tags(app: &App, song: &Song, playing: bool) -> Vec<Line<'static>> {
     row("Length", song.duration.map(fmt_time).unwrap_or_default());
     row(
         "Source",
-        match song.source() {
-            Source::TidalHiRes => "Tidal, better than CD quality".to_owned(),
-            Source::Tidal => "Tidal".to_owned(),
-            Source::Local => "Local".to_owned(),
-        },
+        format!("{}{}", song.source().name(), if song.source().hires() { ", better than CD quality" } else { "" }),
     );
     row("File format", fmt_audio(&song.format));
     if let Some(status) = app.status.as_ref().filter(|_| playing) {
@@ -1145,14 +1154,18 @@ fn server(f: &mut Frame, area: Rect, app: &mut App) {
             }
         }
     }
-    let tidal = if app.has_tidal() {
-        "yes"
-    } else if app.looking_for_tidal() {
-        "…"
-    } else {
-        "no"
-    };
-    rows.push(("Tidal".to_owned(), tidal.to_owned()));
+    for service in Service::ALL {
+        let there = if app.has_library(service) || (service == Service::Tidal && app.has_tidal()) {
+            "yes"
+        } else if app.looking_for(service) {
+            "…"
+        } else if app.services().contains(&service) {
+            "plays it, but shows no library"
+        } else {
+            "no"
+        };
+        rows.push((service.name().to_owned(), there.to_owned()));
+    }
     if let Some(meter) = &app.meter {
         rows.push(("Meter".to_owned(), format!("{} from {}", meter.kind().title(), meter.source.label())));
     }
@@ -1243,7 +1256,7 @@ fn help(f: &mut Frame, app: &App) {
     const LEFT: &[(&str, &str)] = &[
         ("1 … 9, 0", "the tabs; again: back to its top"),
         ("tab", "the next tab (shift: the one before)"),
-        ("/", "search local music and all of Tidal"),
+        ("/", "search local music, Tidal and Qobuz"),
         ("ctrl-f", "search by artist, album, title, year…"),
         ("L", "lyrics of what is playing, and back"),
         ("i", "about this song, its album and artist"),
@@ -1282,7 +1295,7 @@ fn help(f: &mut Frame, app: &App) {
         ("r", "radio: songs like this one (Tidal)"),
         ("f", "favorite: song, album, artist or mix"),
         ("F", "the same for the list which is shown"),
-        ("m", "search everywhere, local music, Tidal"),
+        ("m", "search everywhere, local, Tidal, Qobuz"),
         ("p", "add to a playlist, or to a new one"),
         ("N", "rename the playlist"),
     ];
@@ -1306,21 +1319,28 @@ fn help(f: &mut Frame, app: &App) {
         f.render_widget(Paragraph::new(all), Rect::new(inner.x, inner.y + 1, inner.width, text_rows));
     }
 
-    let mut legend = vec![
-        Span::styled("◆", accent()),
-        Span::styled(" Tidal   ", dim()),
-        Span::styled("◆", Style::new().fg(HIRES)),
-        Span::styled(" Tidal, better than CD   ", dim()),
-        Span::styled("♥", Style::new().fg(HEART)),
-        Span::styled(" favorite", dim()),
-    ];
-    if !app.has_tidal() && !app.looking_for_tidal() {
-        legend.push(Span::styled("   This MPD has no Tidal library.", dim()));
+    let services = app.services();
+    let mut legend = Vec::new();
+    for (service, plain, better) in [(Service::Tidal, Source::Tidal, Source::TidalHiRes), (Service::Qobuz, Source::Qobuz, Source::QobuzHiRes)] {
+        if !services.contains(&service) {
+            continue;
+        }
+        for (source, text) in [(plain, format!(" {}   ", service.name())), (better, " better than CD   ".to_owned())] {
+            if let Some((glyph, style)) = mark(source) {
+                legend.push(Span::styled(glyph, style));
+                legend.push(Span::styled(text, dim()));
+            }
+        }
+    }
+    legend.push(Span::styled("♥", Style::new().fg(HEART)));
+    legend.push(Span::styled(" favorite", dim()));
+    if services.is_empty() && app.online {
+        legend.push(Span::styled("   This MPD has only local music: no Tidal, no Qobuz.", dim()));
     }
     f.render_widget(Line::from(legend), Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1));
 }
 
-fn form(f: &mut Frame, query: &Query, field: usize) {
+fn form(f: &mut Frame, query: &Query, field: usize, scopes: &[Scope]) {
     let inner = popup(f, "Search", 64, Query::FIELDS.len() as u16 + 6);
     let name_style = |index: usize| if index == field { accent().add_modifier(Modifier::BOLD) } else { dim() };
     let mut lines = vec![Line::raw("")];
@@ -1335,7 +1355,7 @@ fn form(f: &mut Frame, query: &Query, field: usize) {
 
     // where to search: chosen, not typed
     let mut spans = vec![Span::styled(format!("{:<8}", "In"), name_style(Query::FIELDS.len()))];
-    for scope in [Scope::All, Scope::Local, Scope::Tidal] {
+    for scope in scopes.iter().copied() {
         let style = if scope == query.scope { bold() } else { dim() };
         spans.push(Span::styled(format!("{}   ", scope.label()), style));
     }

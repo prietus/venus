@@ -10,8 +10,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::lyrics::Lyrics;
 use crate::meta::{AlbumInfo, ArtistInfo};
 use crate::model::{
-    ALBUM_GROUPS, ALBUM_ID, ARTIST_ID, AlbumRef, Edition, Entry, Node, PlayState, Query, Scope, Server, Song, Source, Status, lsinfo, parse_albums,
-    parse_artists, parse_entries, parse_outputs, tidal_segment,
+    ALBUM_GROUPS, ALBUM_ID, ARTIST_ID, AlbumRef, Caps, Edition, Entry, Node, PlayState, Query, Server, Service, Song, Source, Status, lsinfo,
+    parse_albums, parse_artists, parse_entries, parse_outputs, tidal_segment,
 };
 use crate::mpd::{Conn, Error, Response, Target, all_of, filter, quote, term};
 
@@ -29,14 +29,14 @@ const SEARCH_ARTISTS: usize = 24;
 /// The cover with this name, scaled to this number of cells.
 pub type ProtoKey = (String, u16, u16);
 
-/// What this MPD can do.
-#[derive(Clone, Debug, Default)]
-pub struct Caps {
-    /// The directory of the Tidal plugin with a trailing slash (or
-    /// empty if it is the root), if there is one.
-    pub tidal: Option<String>,
-    /// Does it know the ids of Tidal's albums and artists?
+/// What MPD says about itself when it is reached.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Linked {
+    /// Does it know the ids of Tidal's albums and artists
+    /// ([`Caps::ids`])?
     pub ids: bool,
+    /// The streaming services it is configured to play.
+    pub services: Vec<Service>,
 }
 
 /// The key of the id of a mix in the responses of MPD.
@@ -84,8 +84,8 @@ pub enum Event {
     Done(String),
     Failed(String),
     Changed(Vec<String>),
-    /// Is MPD there, and does it know Tidal's ids ([`Caps::ids`])?
-    Link(Result<bool, String>),
+    /// Is MPD there, and what does it have?
+    Link(Result<Linked, String>),
     Proto(ProtoKey, Option<Protocol>),
     /// The lyrics of the song with this URI.
     Lyrics(String, Result<Option<Lyrics>, String>),
@@ -163,16 +163,17 @@ fn artists_command(command: &str, caps: &Caps) -> String {
 }
 
 async fn search(conn: &mut Conn, query: &Query, caps: &Caps) -> Result<Vec<Entry>, Error> {
-    let songs = parse_entries(&conn.run(&query.songs_command(SEARCH_SONGS, caps.ids)).await?.pairs, "");
-    // an MPD which does not know the ids of Tidal searches everywhere
+    let songs = parse_entries(&conn.run(&query.songs_command(SEARCH_SONGS, caps)).await?.pairs, "");
+    // an MPD which can not search in one place only searches everywhere
     let songs: Vec<&Song> = songs.iter().filter_map(|e| e.song()).filter(|s| query.scope.allows(s.source())).collect();
-    let listed = caps.ids || query.scope == Scope::All;
+    let listed = caps.scope(query.scope).is_some();
 
     // albums: those with this title, then those of the songs
     let mut albums: Vec<AlbumRef> = Vec::new();
-    if let Some(command) = query.albums_command(caps.ids).filter(|_| listed) {
+    if let Some(command) = query.albums_command(caps).filter(|_| listed) {
         if let Some(r) = soft(conn.run(&albums_command(&command, caps)).await)? {
             albums = parse_albums(&r.pairs);
+            albums.retain(|a| query.scope.allows(a.source));
             let wanted = if query.album.trim().is_empty() { query.any.trim() } else { query.album.trim() }.to_lowercase();
             albums.sort_by_cached_key(|a| (rank(&a.album, &wanted), a.artist.to_lowercase(), a.date.clone()));
             albums.truncate(SEARCH_ALBUMS);
@@ -191,7 +192,7 @@ async fn search(conn: &mut Conn, query: &Query, caps: &Caps) -> Result<Vec<Entry
 
     // artists: those with this name, then those of the songs
     let mut artists: Vec<(String, String)> = Vec::new();
-    if let Some(command) = query.artists_command(caps.ids).filter(|_| listed) {
+    if let Some(command) = query.artists_command(caps).filter(|_| listed) {
         if let Some(r) = soft(conn.run(&artists_command(&command, caps)).await)? {
             artists = parse_artists(&r.pairs);
             let wanted = if query.artist.trim().is_empty() { query.any.trim() } else { query.artist.trim() }.to_lowercase();
@@ -280,20 +281,28 @@ async fn artist(conn: &mut Conn, name: &str, id: &str, caps: &Caps) -> Result<Ve
     Ok(entries)
 }
 
-/// An album which is both among the local music and in Tidal is
-/// shown as two.
+/// An album which is in more than one place (among the local music,
+/// in Tidal, in Qobuz) is shown as one for each.
 fn by_source(entries: Vec<Entry>) -> Vec<Entry> {
-    let is_local = |e: &Entry| e.song().is_some_and(|s| s.source() == Source::Local);
-    let local = entries.iter().filter(|e| is_local(e)).count();
-    if local == 0 || local == entries.len() {
+    let name = |e: &Entry| e.song().map_or("", |s| s.source().name());
+    let mut names: Vec<&str> = Vec::new();
+    for entry in &entries {
+        if !names.contains(&name(entry)) {
+            names.push(name(entry));
+        }
+    }
+    if names.len() < 2 {
         return entries;
     }
+    // the local music first, then the others as MPD gave them
+    names.sort_by_key(|n| *n != Source::Local.name());
 
-    let (local, tidal): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(is_local);
-    let mut out = vec![Entry::Header(format!("Local · {}", local.len()))];
-    out.extend(local);
-    out.push(Entry::Header(format!("Tidal · {}", tidal.len())));
-    out.extend(tidal);
+    let mut out = Vec::with_capacity(entries.len() + names.len());
+    for wanted in names {
+        let group: Vec<Entry> = entries.iter().filter(|e| name(e) == wanted).cloned().collect();
+        out.push(Entry::Header(format!("{wanted} · {}", group.len())));
+        out.extend(group);
+    }
     out
 }
 
@@ -315,15 +324,14 @@ async fn list(conn: &mut Conn, node: &Node, caps: &Caps) -> Result<Vec<Entry>, E
             albums.iter().map(|a| a.entry(true)).collect()
         }
         Node::Album { artist, album, edition } => {
-            // an MPD which does not know the ids can not tell them apart
-            let edition = if caps.ids { edition } else { &Edition::Any };
-            let r = conn.run(&Node::album_command("find", artist, album, edition)).await?;
+            let r = conn.run(&Node::album_command("find", artist, album, edition, caps)).await?;
             let mut entries = parse_entries(&r.pairs, "");
             if entries.is_empty() && !artist.is_empty() && !matches!(edition, Edition::Tidal(_)) {
                 // e.g. a compilation, whose artist is not the one of its songs
-                entries = parse_entries(&conn.run(&Node::album_command("find", "", album, edition)).await?.pairs, "");
+                entries = parse_entries(&conn.run(&Node::album_command("find", "", album, edition, caps)).await?.pairs, "");
             }
-            if *edition == Edition::Any { by_source(entries) } else { entries }
+            // an MPD which does not tell the editions apart gives them all
+            by_source(entries)
         }
         Node::Artists(command) => {
             let r = conn.run(&artists_command(command, caps)).await?;
@@ -492,7 +500,15 @@ pub async fn idle(target: Target, events: UnboundedSender<Event>) {
                     Err(Error::Ack { .. }) => false,
                     Err(e) => break 'link e,
                 };
-                if events.send(Event::Link(Ok(ids))).is_err() {
+                // the plugins which are configured, not the ones MPD was built with
+                let services = match soft(conn.run("urlhandlers").await) {
+                    Ok(handlers) => {
+                        let pairs = handlers.map(|r| r.pairs).unwrap_or_default();
+                        Service::ALL.into_iter().filter(|s| pairs.iter().any(|(k, v)| k == "handler" && v == s.scheme())).collect()
+                    }
+                    Err(e) => break 'link e,
+                };
+                if events.send(Event::Link(Ok(Linked { ids, services }))).is_err() {
                     return;
                 }
                 loop {

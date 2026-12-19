@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use crate::mpd::{all_of, quote, term};
+use crate::mpd::{all_of, filter_str, quote, term};
 
 pub type Pairs = Vec<(String, String)>;
 
@@ -25,14 +25,21 @@ pub enum Scope {
     All,
     Local,
     Tidal,
+    Qobuz,
 }
 
 impl Scope {
-    pub fn next(self) -> Scope {
-        match self {
-            Scope::All => Scope::Local,
-            Scope::Local => Scope::Tidal,
-            Scope::Tidal => Scope::All,
+    /// Where one can search, with these services.
+    pub fn choices(services: &[Service]) -> Vec<Scope> {
+        let mut out = vec![Scope::All, Scope::Local];
+        out.extend(services.iter().map(|s| Scope::of(*s)));
+        out
+    }
+
+    pub fn of(service: Service) -> Scope {
+        match service {
+            Service::Tidal => Scope::Tidal,
+            Service::Qobuz => Scope::Qobuz,
         }
     }
 
@@ -41,6 +48,7 @@ impl Scope {
             Scope::All => "everywhere",
             Scope::Local => "local music",
             Scope::Tidal => "Tidal",
+            Scope::Qobuz => "Qobuz",
         }
     }
 
@@ -48,26 +56,117 @@ impl Scope {
         match self {
             Scope::All => true,
             Scope::Local => source == Source::Local,
-            Scope::Tidal => source != Source::Local,
+            Scope::Tidal => source.service() == Some(Service::Tidal),
+            Scope::Qobuz => source.service() == Some(Service::Qobuz),
+        }
+    }
+}
+
+/// A streaming service whose catalog MPD shows next to the local
+/// music.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Service {
+    Tidal,
+    Qobuz,
+}
+
+impl Service {
+    pub const ALL: [Service; 2] = [Service::Tidal, Service::Qobuz];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Service::Tidal => "Tidal",
+            Service::Qobuz => "Qobuz",
         }
     }
 
-    /// The part of a filter which leaves only the songs from there.
-    /// Only an MPD which knows the ids of Tidal understands it.
-    fn term(self) -> Option<String> {
+    /// How the URIs of its songs begin.  MPD tells the ones it plays
+    /// (`urlhandlers`): those of the plugins which are configured.
+    pub fn scheme(self) -> &'static str {
         match self {
-            Scope::All => None,
-            Scope::Local => Some(term(ALBUM_ID, "==", "")),
-            Scope::Tidal => Some(term(ALBUM_ID, "!=", "")),
+            Service::Tidal => "tidal://",
+            Service::Qobuz => "qobuz://",
+        }
+    }
+
+    /// The directory which contains all of these is its library.
+    pub fn marks(self) -> [&'static str; 3] {
+        match self {
+            Service::Tidal => ["Albums", "Artists", "Mixes"],
+            Service::Qobuz => ["Albums", "Artists", "Discover"],
+        }
+    }
+}
+
+/// What this MPD has besides the local music, as far as it is known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// The directory of the library of Tidal with a trailing slash
+    /// (or empty if it is the root), if it was found.
+    pub tidal: Option<String>,
+    /// The same for Qobuz.
+    pub qobuz: Option<String>,
+    /// Does MPD know the ids of Tidal's albums and artists?
+    pub ids: bool,
+}
+
+/// The comments by which the Qobuz plugin marks its songs.
+const QOBUZ_COMMENTS: [&str; 2] = ["QOBUZ", "QOBUZ HI-RES"];
+
+impl Caps {
+    pub fn prefix(&self, service: Service) -> Option<&str> {
+        match service {
+            Service::Tidal => self.tidal.as_deref(),
+            Service::Qobuz => self.qobuz.as_deref(),
+        }
+    }
+
+    /// The part of a filter which makes MPD ask only this service:
+    /// its directory.  `None` if that is unknown, or if it is all
+    /// there is.
+    fn inside(&self, service: Service) -> Option<String> {
+        let dir = self.prefix(service)?.trim_end_matches('/');
+        (!dir.is_empty()).then(|| format!("(base {})", filter_str(dir)))
+    }
+
+    /// The parts of a filter which leave only the local music.
+    fn local(&self) -> Vec<String> {
+        let mut terms = Vec::new();
+        if self.ids {
+            terms.push(term(ALBUM_ID, "==", ""));
+        }
+        if self.qobuz.is_some() {
+            // what is from Qobuz has no id, but says so
+            terms.extend(QOBUZ_COMMENTS.iter().map(|c| term("comment", "!=", c)));
+        }
+        terms
+    }
+
+    /// The parts of a filter which leave only what is there; `None`
+    /// if this MPD can not be asked for that, and gives everything.
+    pub fn scope(&self, scope: Scope) -> Option<Vec<String>> {
+        match scope {
+            Scope::All => Some(Vec::new()),
+            // an MPD which does not know the ids of Tidal has nothing
+            // which tells its songs apart
+            Scope::Local => self.ids.then(|| self.local()),
+            Scope::Tidal => {
+                let mut terms: Vec<String> = self.inside(Service::Tidal).into_iter().collect();
+                if self.ids {
+                    terms.push(term(ALBUM_ID, "!=", ""));
+                }
+                (self.ids || self.tidal.is_some()).then_some(terms)
+            }
+            Scope::Qobuz => self.qobuz.as_ref().map(|_| self.inside(Service::Qobuz).into_iter().collect()),
         }
     }
 }
 
 /// A filter of these parts (empty values are left out) and of the scope.
-fn expression(parts: &[(&str, &str, &str)], scope: Option<Scope>) -> String {
+fn expression(parts: &[(&str, &str, &str)], scope: Vec<String>) -> String {
     let mut terms: Vec<String> =
         parts.iter().filter(|(_, _, value)| !value.is_empty()).map(|(tag, op, value)| term(tag, op, value)).collect();
-    terms.extend(scope.and_then(Scope::term));
+    terms.extend(scope);
     all_of(&terms)
 }
 
@@ -111,14 +210,14 @@ impl Query {
         parts.join(" · ")
     }
 
-    /// `ids`: does MPD know the ids of Tidal?  Without them it can
-    /// not search in one place only.
-    fn scope(&self, ids: bool) -> Option<Scope> {
-        ids.then_some(self.scope)
+    /// The parts of a filter for the place to search in.  An MPD
+    /// which can not search in one place only searches everywhere.
+    fn scope(&self, caps: &Caps) -> Vec<String> {
+        caps.scope(self.scope).unwrap_or_default()
     }
 
     /// The songs.  `search` ignores case.
-    pub fn songs_command(&self, limit: usize, ids: bool) -> String {
+    pub fn songs_command(&self, limit: usize, caps: &Caps) -> String {
         let expression = expression(
             &[
                 ("any", "contains", self.any.trim()),
@@ -128,14 +227,14 @@ impl Query {
                 ("genre", "contains", self.genre.trim()),
                 ("date", "starts_with", self.date.trim()),
             ],
-            self.scope(ids),
+            self.scope(caps),
         );
         format!("search {expression} window 0:{limit}")
     }
 
     /// The albums whose title (and artist) match; `None` if this
     /// query says nothing about albums.
-    pub fn albums_command(&self, ids: bool) -> Option<String> {
+    pub fn albums_command(&self, caps: &Caps) -> Option<String> {
         if !self.title.trim().is_empty() || !self.genre.trim().is_empty() || !self.date.trim().is_empty() {
             return None;
         }
@@ -143,16 +242,16 @@ impl Query {
         if album.is_empty() && self.artist.trim().is_empty() {
             return None;
         }
-        let expression = expression(&[("album", "contains_ci", album), ("albumartist", "contains_ci", self.artist.trim())], self.scope(ids));
+        let expression = expression(&[("album", "contains_ci", album), ("albumartist", "contains_ci", self.artist.trim())], self.scope(caps));
         Some(format!("list album {expression} group albumartist group date"))
     }
 
-    pub fn artists_command(&self, ids: bool) -> Option<String> {
+    pub fn artists_command(&self, caps: &Caps) -> Option<String> {
         if self.advanced() && (self.artist.trim().is_empty() || !self.album.trim().is_empty() || !self.title.trim().is_empty()) {
             return None;
         }
         let name = if self.artist.trim().is_empty() { self.any.trim() } else { self.artist.trim() };
-        (!name.is_empty()).then(|| format!("list albumartist {}", expression(&[("albumartist", "contains_ci", name)], self.scope(ids))))
+        (!name.is_empty()).then(|| format!("list albumartist {}", expression(&[("albumartist", "contains_ci", name)], self.scope(caps))))
     }
 }
 
@@ -190,18 +289,29 @@ impl Node {
 
     /// The command which finds (or, with `findadd`, queues) the songs
     /// of an album.
-    pub fn album_command(verb: &str, artist: &str, album: &str, edition: &Edition) -> String {
+    pub fn album_command(verb: &str, artist: &str, album: &str, edition: &Edition, caps: &Caps) -> String {
+        // an MPD which does not know the ids can not tell them apart
+        let edition = match edition {
+            Edition::Local | Edition::Tidal(_) if !caps.ids => &Edition::Any,
+            edition => edition,
+        };
+
         let mut terms = Vec::new();
         match edition {
             // the id says it all
-            Edition::Tidal(id) => terms.push(term(ALBUM_ID, "==", id)),
+            Edition::Tidal(id) => {
+                terms.push(term(ALBUM_ID, "==", id));
+                terms.extend(caps.inside(Service::Tidal));
+            }
             _ => {
                 terms.push(term("album", "==", album));
                 if !artist.is_empty() {
                     terms.push(term("albumartist", "==", artist));
                 }
-                if *edition == Edition::Local {
-                    terms.push(term(ALBUM_ID, "==", ""));
+                match edition {
+                    Edition::Local => terms.extend(caps.local()),
+                    Edition::Qobuz => terms.extend(caps.inside(Service::Qobuz)),
+                    _ => {}
                 }
             }
         }
@@ -224,6 +334,8 @@ pub enum Edition {
     Local,
     /// The album with this id in Tidal.
     Tidal(String),
+    /// The one in Qobuz, which MPD knows by its title and artist only.
+    Qobuz,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +343,39 @@ pub enum Source {
     Local,
     Tidal,
     TidalHiRes,
+    Qobuz,
+    QobuzHiRes,
+}
+
+impl Source {
+    /// What the plugins of MPD write in the comment of their songs.
+    pub fn of_comment(comment: &str) -> Source {
+        match comment {
+            "TIDAL" => Source::Tidal,
+            "TIDAL HI-RES" => Source::TidalHiRes,
+            "QOBUZ" => Source::Qobuz,
+            "QOBUZ HI-RES" => Source::QobuzHiRes,
+            _ => Source::Local,
+        }
+    }
+
+    pub fn service(self) -> Option<Service> {
+        match self {
+            Source::Local => None,
+            Source::Tidal | Source::TidalHiRes => Some(Service::Tidal),
+            Source::Qobuz | Source::QobuzHiRes => Some(Service::Qobuz),
+        }
+    }
+
+    /// Better than CD quality?
+    pub fn hires(self) -> bool {
+        matches!(self, Source::TidalHiRes | Source::QobuzHiRes)
+    }
+
+    /// `Tidal`, `Qobuz` or `Local`.
+    pub fn name(self) -> &'static str {
+        self.service().map_or("Local", Service::name)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -341,6 +486,8 @@ impl Song {
     pub fn edition(&self, ids: bool) -> Edition {
         if !self.album_id.is_empty() {
             Edition::Tidal(self.album_id.clone())
+        } else if self.source().service() == Some(Service::Qobuz) {
+            Edition::Qobuz
         } else if ids && self.source() == Source::Local {
             Edition::Local
         } else {
@@ -349,12 +496,13 @@ impl Song {
     }
 
     pub fn source(&self) -> Source {
-        if self.comment == "TIDAL HI-RES" {
-            Source::TidalHiRes
-        } else if self.comment == "TIDAL" || self.uri.starts_with("tidal://") {
-            Source::Tidal
-        } else {
-            Source::Local
+        match Source::of_comment(&self.comment) {
+            // a song in the queue which MPD knows nothing about yet
+            Source::Local => Service::ALL
+                .into_iter()
+                .find(|s| self.uri.starts_with(s.scheme()))
+                .map_or(Source::Local, |s| if s == Service::Tidal { Source::Tidal } else { Source::Qobuz }),
+            source => source,
         }
     }
 
@@ -533,12 +681,12 @@ pub fn parse_albums(pairs: &Pairs) -> Vec<AlbumRef> {
             "Comment" => comment = value.clone(),
             ALBUM_ID => id = Some(value.clone()),
             "Album" if !value.is_empty() => {
+                let told = Source::of_comment(&comment);
                 let (edition, source) = match &id {
+                    _ if told.service() == Some(Service::Qobuz) => (Edition::Qobuz, told),
                     None => (Edition::Any, Source::Local),
                     Some(id) if id.is_empty() => (Edition::Local, Source::Local),
-                    Some(id) => {
-                        (Edition::Tidal(id.clone()), if comment == "TIDAL HI-RES" { Source::TidalHiRes } else { Source::Tidal })
-                    }
+                    Some(id) => (Edition::Tidal(id.clone()), if told == Source::TidalHiRes { told } else { Source::Tidal }),
                 };
 
                 // the same album with two dates (of some of its songs) is one album
@@ -546,6 +694,10 @@ pub fn parse_albums(pairs: &Pairs) -> Vec<AlbumRef> {
                     Some(old) => {
                         if old.date.is_empty() || (!date.is_empty() && date < old.date) {
                             old.date = date.clone();
+                        }
+                        // Qobuz may have it in two qualities
+                        if source.hires() {
+                            old.source = source;
                         }
                     }
                     None => out.push(AlbumRef { artist: artist.clone(), album: value.clone(), date: date.clone(), edition, source }),
@@ -871,41 +1023,124 @@ mod tests {
 
     #[test]
     fn queries() {
+        // an MPD with the ids of Tidal, one without, and ones which
+        // have the libraries of the services in these directories
+        let ids = Caps { ids: true, ..Caps::default() };
+        let plain = Caps::default();
+        let tidal_there = Caps { tidal: Some("Tidal/".into()), ..ids.clone() };
+        let qobuz_there = Caps { qobuz: Some("Qobuz/".into()), ..ids.clone() };
+
         let q = Query::words(" tubular ");
-        assert_eq!(q.songs_command(9, true), r#"search "(any contains \"tubular\")" window 0:9"#);
-        assert_eq!(q.albums_command(true).unwrap(), r#"list album "(album contains_ci \"tubular\")" group albumartist group date"#);
-        assert_eq!(q.artists_command(true).unwrap(), r#"list albumartist "(albumartist contains_ci \"tubular\")""#);
+        assert_eq!(q.songs_command(9, &ids), r#"search "(any contains \"tubular\")" window 0:9"#);
+        assert_eq!(q.albums_command(&ids).unwrap(), r#"list album "(album contains_ci \"tubular\")" group albumartist group date"#);
+        assert_eq!(q.artists_command(&ids).unwrap(), r#"list albumartist "(albumartist contains_ci \"tubular\")""#);
 
         let local = Query { scope: Scope::Local, ..q.clone() };
-        assert_eq!(local.songs_command(9, true), r#"search "((any contains \"tubular\") AND (TIDAL_ALBUMID == \"\"))" window 0:9"#);
+        assert_eq!(local.songs_command(9, &ids), r#"search "((any contains \"tubular\") AND (TIDAL_ALBUMID == \"\"))" window 0:9"#);
         // an MPD which does not know the ids
-        assert_eq!(local.songs_command(9, false), q.songs_command(9, false));
+        assert_eq!(local.songs_command(9, &plain), q.songs_command(9, &plain));
         assert_eq!(local.label(), "tubular · in local music");
+        // what is from Qobuz has no id, but a comment
+        assert_eq!(
+            local.songs_command(9, &qobuz_there),
+            r#"search "((any contains \"tubular\") AND (TIDAL_ALBUMID == \"\") AND (comment != \"QOBUZ\") AND (comment != \"QOBUZ HI-RES\"))" window 0:9"#
+        );
+
         let tidal = Query { scope: Scope::Tidal, ..q.clone() };
         assert_eq!(
-            tidal.artists_command(true).unwrap(),
+            tidal.artists_command(&ids).unwrap(),
             r#"list albumartist "((albumartist contains_ci \"tubular\") AND (TIDAL_ALBUMID != \"\"))""#
         );
+        // only Tidal is asked once it is known where it is
+        assert_eq!(
+            tidal.artists_command(&tidal_there).unwrap(),
+            r#"list albumartist "((albumartist contains_ci \"tubular\") AND (base \"Tidal\") AND (TIDAL_ALBUMID != \"\"))""#
+        );
+
+        let qobuz = Query { scope: Scope::Qobuz, ..q.clone() };
+        assert_eq!(qobuz.songs_command(9, &qobuz_there), r#"search "((any contains \"tubular\") AND (base \"Qobuz\"))" window 0:9"#);
+        assert_eq!(qobuz.label(), "tubular · in Qobuz");
+        // not found (yet): everything is searched, and sorted out here
+        assert_eq!(qobuz.songs_command(9, &ids), q.songs_command(9, &ids));
+        assert!(ids.scope(Scope::Qobuz).is_none() && qobuz_there.scope(Scope::Qobuz).is_some() && plain.scope(Scope::Local).is_none());
+        // an MPD whose whole database is Qobuz
+        let only = Caps { qobuz: Some(String::new()), ..Caps::default() };
+        assert_eq!(qobuz.songs_command(9, &only), q.songs_command(9, &only));
+        assert!(only.scope(Scope::Qobuz).is_some());
+
         assert!(Scope::Tidal.allows(Source::TidalHiRes) && !Scope::Tidal.allows(Source::Local) && Scope::Local.allows(Source::Local));
-        assert_eq!(Scope::All.next().next().next(), Scope::All);
+        assert!(Scope::Qobuz.allows(Source::QobuzHiRes) && !Scope::Qobuz.allows(Source::Tidal) && !Scope::Tidal.allows(Source::Qobuz));
+        assert!(!Scope::Local.allows(Source::Qobuz));
+        assert_eq!(Scope::choices(&[]), [Scope::All, Scope::Local]);
+        assert_eq!(Scope::choices(&[Service::Qobuz]), [Scope::All, Scope::Local, Scope::Qobuz]);
+        assert_eq!(Scope::choices(&Service::ALL), [Scope::All, Scope::Local, Scope::Tidal, Scope::Qobuz]);
 
         let q = Query { artist: "oldfield".into(), title: "shadow".into(), ..Query::default() };
-        assert!(q.advanced() && q.albums_command(true).is_none() && q.artists_command(true).is_none());
-        assert_eq!(q.songs_command(9, true), r#"search "((artist contains \"oldfield\") AND (title contains \"shadow\"))" window 0:9"#);
+        assert!(q.advanced() && q.albums_command(&ids).is_none() && q.artists_command(&ids).is_none());
+        assert_eq!(q.songs_command(9, &ids), r#"search "((artist contains \"oldfield\") AND (title contains \"shadow\"))" window 0:9"#);
         assert_eq!(q.label(), "artist: oldfield · title: shadow");
 
         assert_eq!(
-            Node::album_command("findadd", "Mike Oldfield", "Crises", &Edition::Any),
+            Node::album_command("findadd", "Mike Oldfield", "Crises", &Edition::Any, &ids),
             r#"findadd "((album == \"Crises\") AND (albumartist == \"Mike Oldfield\"))""#
         );
         assert_eq!(
-            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Local),
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Local, &ids),
             r#"find "((album == \"Crises\") AND (albumartist == \"Mike Oldfield\") AND (TIDAL_ALBUMID == \"\"))""#
         );
-        assert_eq!(Node::album_command("find", "", "Crises", &Edition::Any), r#"find "(album == \"Crises\")""#);
+        assert_eq!(Node::album_command("find", "", "Crises", &Edition::Any, &ids), r#"find "(album == \"Crises\")""#);
         assert_eq!(
-            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Tidal("77".into())),
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Tidal("77".into()), &ids),
             r#"find "(TIDAL_ALBUMID == \"77\")""#
+        );
+        assert_eq!(
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Tidal("77".into()), &tidal_there),
+            r#"find "((TIDAL_ALBUMID == \"77\") AND (base \"Tidal\"))""#
+        );
+        // an MPD without the ids can not tell the editions apart
+        assert_eq!(
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Local, &plain),
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Any, &plain)
+        );
+        // Qobuz: by title and artist, in its directory
+        assert_eq!(
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Qobuz, &qobuz_there),
+            r#"find "((album == \"Crises\") AND (albumartist == \"Mike Oldfield\") AND (base \"Qobuz\"))""#
+        );
+        assert_eq!(
+            Node::album_command("find", "Mike Oldfield", "Crises", &Edition::Local, &qobuz_there),
+            r#"find "((album == \"Crises\") AND (albumartist == \"Mike Oldfield\") AND (TIDAL_ALBUMID == \"\") AND (comment != \"QOBUZ\") AND (comment != \"QOBUZ HI-RES\"))""#
+        );
+    }
+
+    #[test]
+    fn qobuz() {
+        // a song as the Qobuz plugin gives it, and one which was only queued
+        let song = parse_entries(&pairs("file: qobuz://track/49627892\nTitle: Starless\nAlbum: Red\nAlbumArtist: King Crimson\nComment: QOBUZ HI-RES"), "");
+        let song = song[0].song().unwrap();
+        assert_eq!((song.source(), song.edition(true), song.tidal_id()), (Source::QobuzHiRes, Edition::Qobuz, None));
+        let bare = Song { uri: "qobuz://track/1".into(), ..Song::default() };
+        assert_eq!((bare.source(), bare.source().name(), bare.source().hires()), (Source::Qobuz, "Qobuz", false));
+        assert_eq!(Song { uri: "tidal://track/1".into(), ..Song::default() }.source(), Source::Tidal);
+        assert_eq!(Song { uri: "a/b.flac".into(), comment: "nice".into(), ..Song::default() }.source(), Source::Local);
+
+        // albums: the comment tells those of Qobuz, which have no id;
+        // the same album in two qualities is one, in the better one
+        let albums = parse_albums(&pairs(
+            "Comment: \nTIDAL_ALBUMID: \nDate: 1974\nAlbum: Red\n\
+             Comment: QOBUZ\nTIDAL_ALBUMID: \nDate: 1974\nAlbum: Red\nAlbum: USA\n\
+             Comment: QOBUZ HI-RES\nTIDAL_ALBUMID: \nDate: 1974\nAlbum: Red\n\
+             Comment: TIDAL\nTIDAL_ALBUMID: 5\nDate: 1974\nAlbum: Red",
+        ));
+        let told: Vec<(&str, &Edition, Source)> = albums.iter().map(|a| (a.album.as_str(), &a.edition, a.source)).collect();
+        assert_eq!(
+            told,
+            [
+                ("Red", &Edition::Local, Source::Local),
+                ("Red", &Edition::Qobuz, Source::QobuzHiRes),
+                ("USA", &Edition::Qobuz, Source::Qobuz),
+                ("Red", &Edition::Tidal("5".into()), Source::Tidal),
+            ]
         );
     }
 

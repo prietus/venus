@@ -2,31 +2,40 @@
 
 A terminal client for [MPD](https://www.musicpd.org/) in tabs, with
 cover art, metadata and everything the
-[MPD branch with Tidal](https://github.com/prietus/MPD/tree/tidal-oauth)
-offers.  With a plain MPD, everything except Tidal works as well.
+[MPD with Tidal and Qobuz](https://github.com/prietus/mpd-streaming)
+offers.  With a plain MPD, everything except Tidal and Qobuz works as
+well.
 
 ![venus in kitty: the queue, the cover of what is playing and the meters](docs/venus.webp)
 
 | | Tab | |
 |---|---|---|
 | `1` | Queue | what is playing, large, with the queue and a meter |
-| `2` | Library | the directories of MPD: local music and Tidal |
-| `3` | Albums | all albums (local and your Tidal favorites) |
+| `2` | Library | the directories of MPD: local music, Tidal and Qobuz |
+| `3` | Albums | all albums (local and your favorites in Tidal and Qobuz) |
 | `4` | Artists | all album artists; each one opens its albums |
 | `5` | Tidal | Home, For You, Explore, genres, moods, HiRes, mixes, new releases, your albums, artists, playlists, tracks |
-| `6` | Playlists | stored playlists, also those of Tidal; rename, delete, edit |
-| `7` | Search | albums, artists and songs, local and in all of Tidal |
-| `8` | Lyrics | lyrics which follow the song |
-| `9` | Info | all tags of a song, its album (credits, label) and its artist (biography) |
-| `0` | Server | outputs, replay gain, crossfade, statistics |
+| `6` | Qobuz | Discover (new releases, most streamed, press awards, Qobuzissime, ideal discography, playlists), your albums, artists, playlists, tracks |
+| `7` | Playlists | stored playlists, also those of Tidal; rename, delete, edit |
+| `8` | Search | albums, artists and songs: local, in all of Tidal and in all of Qobuz |
+| `9` | Lyrics | lyrics which follow the song |
+| `0` | Info | all tags of a song, its album (credits, label) and its artist (biography) |
+| | Server | outputs, replay gain, crossfade, statistics |
+
+The tabs Tidal and Qobuz are there only if MPD is configured for that
+service: venus asks MPD which streams it plays (`urlhandlers`), and
+then looks for the library of each among the directories.  The keys
+follow the tabs which are shown, so with one service `0` is Server and
+with none `5` is Playlists; with both, Server is reached with `Tab`.
 
 - **Search** finds albums, artists and songs at once, grouped.  `/`
   searches for words, `ctrl-f` by artist, album, title, genre and year.
-  `m` searches for the same everywhere, in the local music only or in
-  Tidal only.
+  `m` searches for the same everywhere, in the local music only, in
+  Tidal only or in Qobuz only.
   An album opens with its tracks, an artist with all albums and, from
   Tidal, top tracks, radio, similar artists and singles.  Each edition
-  of an album in Tidal is an album of its own, marked `◆`.
+  of an album in Tidal is an album of its own, marked `◆`; what is
+  from Qobuz is marked `●`.  Yellow marks are better than CD quality.
 - **Info** (`i` on any song): every tag MPD has, the format of the file
   and what the DAC gets; from [MusicBrainz](https://musicbrainz.org)
   the release, label, genres and credits; from Wikipedia the biography
@@ -128,8 +137,14 @@ do not come through it, so they are missing or approximate here:
   of Tidal (e.g. in Home) can not.
 - Whether playback is bit-perfect, and the format the device really
   gets: the lines `audio` and `bitperfect` of `outputs` in the MPD
-  branch with Tidal.  Without them nothing is claimed, and "To the
+  with Tidal and Qobuz.  Without them nothing is claimed, and "To the
   DAC" is the format of the song as MPD plays it.
+- Qobuz: MPD does not tell the ids of its albums and artists, so
+  venus knows them by artist and title: two editions with the same
+  title are shown as one album.  MPD still asks Qobuz when only the
+  local music is wanted (and then leaves out what Qobuz answers), so
+  opening a local album can take a few seconds the first time.  The
+  favorites in Qobuz are shown, but can not be changed.
 - Tidal's reviews, biographies, credits and lyrics; Info uses
   MusicBrainz and Wikipedia instead, Lyrics uses lrclib.net.
 

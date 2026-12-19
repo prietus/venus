@@ -16,10 +16,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::lyrics::Lyrics;
 use crate::meter_art::MeterArt;
 use crate::meta::{AlbumInfo, ArtistInfo};
-use crate::model::{Edition, Entry, Node, PlayState, Query, Scope, Server, Song, Status};
+use crate::model::{Caps, Edition, Entry, Node, PlayState, Query, Scope, Server, Service, Song, Status};
 use crate::mpd::quote;
 use crate::vu::Meter;
-use crate::worker::{Caps, Ctl, Event, FAVORITES, Ids, Job, ProtoKey};
+use crate::worker::{Ctl, Event, FAVORITES, Ids, Job, ProtoKey};
 
 /// Do not load previews while the cursor is still moving.
 const SETTLE: Duration = Duration::from_millis(120);
@@ -35,7 +35,10 @@ pub enum Tab {
     Library,
     Albums,
     Artists,
+    /// Only with an MPD which is configured for Tidal.
     Tidal,
+    /// Only with an MPD which is configured for Qobuz.
+    Qobuz,
     Playlists,
     Search,
     Lyrics,
@@ -44,26 +47,62 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 10] =
-        [Tab::Queue, Tab::Library, Tab::Albums, Tab::Artists, Tab::Tidal, Tab::Playlists, Tab::Search, Tab::Lyrics, Tab::Info, Tab::Server];
+    /// All there are; [`App::tabs`] tells the ones of this MPD.
+    pub const ALL: [Tab; 11] = [
+        Tab::Queue,
+        Tab::Library,
+        Tab::Albums,
+        Tab::Artists,
+        Tab::Tidal,
+        Tab::Qobuz,
+        Tab::Playlists,
+        Tab::Search,
+        Tab::Lyrics,
+        Tab::Info,
+        Tab::Server,
+    ];
+
+    /// The keys which open the tabs that are shown, in their order.
+    /// With both services there is one tab more than keys: the last
+    /// one is reached with Tab.
+    const KEYS: [char; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
 
     pub fn index(self) -> usize {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }
 
     pub fn title(self) -> &'static str {
-        ["Queue", "Library", "Albums", "Artists", "Tidal", "Playlists", "Search", "Lyrics", "Info", "Server"][self.index()]
+        ["Queue", "Library", "Albums", "Artists", "Tidal", "Qobuz", "Playlists", "Search", "Lyrics", "Info", "Server"][self.index()]
     }
 
-    /// The key which opens it.
-    pub fn key(self) -> char {
-        ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'][self.index()]
+    /// The service whose library it shows.
+    pub fn service(self) -> Option<Service> {
+        match self {
+            Tab::Tidal => Some(Service::Tidal),
+            Tab::Qobuz => Some(Service::Qobuz),
+            _ => None,
+        }
+    }
+
+    pub fn of(service: Service) -> Tab {
+        match service {
+            Service::Tidal => Tab::Tidal,
+            Service::Qobuz => Tab::Qobuz,
+        }
     }
 
     /// Does it show lists which one can walk into?
     pub fn browses(self) -> bool {
-        matches!(self, Tab::Library | Tab::Albums | Tab::Artists | Tab::Tidal | Tab::Playlists | Tab::Search)
+        matches!(self, Tab::Library | Tab::Albums | Tab::Artists | Tab::Tidal | Tab::Qobuz | Tab::Playlists | Tab::Search)
     }
+}
+
+/// The choice after (or before) this one, around the end.
+fn turn<T: Copy + PartialEq>(choices: &[T], now: T, back: bool) -> T {
+    let Some(at) = choices.iter().position(|c| *c == now) else {
+        return choices.first().copied().unwrap_or(now);
+    };
+    choices[(at + if back { choices.len() - 1 } else { 1 }) % choices.len()]
 }
 
 pub enum Input {
@@ -174,7 +213,7 @@ pub struct App {
     /// Where L and i return to.
     last_tab: Tab,
     /// For each tab, the lists from its first one to the one shown.
-    paths: [Vec<Node>; 10],
+    paths: [Vec<Node>; Tab::ALL.len()],
     sel: HashMap<Node, usize>,
     cache: HashMap<Node, Result<Arc<Vec<Entry>>, String>>,
     inflight: HashSet<Node>,
@@ -251,11 +290,11 @@ pub struct App {
     /// The cursor in the queue stays on the song which is playing
     /// until the user moves it.
     follow_playing: bool,
-    /// The directory of the Tidal plugin, with a trailing slash unless
-    /// it is the root.
-    tidal_prefix: Option<String>,
-    /// Does MPD know the ids of Tidal's albums and artists?
-    ids: bool,
+    /// Where the libraries of the streaming services are, and
+    /// whether MPD knows the ids of Tidal's albums and artists.
+    caps: Caps,
+    /// The streaming services which MPD is configured to play.
+    configured: Vec<Service>,
     probes: Vec<Node>,
     probing: HashSet<Node>,
 
@@ -280,7 +319,7 @@ impl App {
         let mut cache = HashMap::new();
         cache.insert(Node::Searches, Ok(Arc::new(Vec::new())));
 
-        let mut paths: [Vec<Node>; 10] = Default::default();
+        let mut paths: [Vec<Node>; Tab::ALL.len()] = Default::default();
         paths[Tab::Queue.index()] = vec![Node::Queue];
         paths[Tab::Library.index()] = vec![Node::Root];
         paths[Tab::Albums.index()] = vec![Node::all_albums()];
@@ -342,8 +381,8 @@ impl App {
             picker,
             last_move: Instant::now(),
             follow_playing: true,
-            tidal_prefix: None,
-            ids: false,
+            caps: Caps::default(),
+            configured: Vec::new(),
             probes: Vec::new(),
             probing: HashSet::new(),
             workers: jobs.into_iter().map(|jobs| Worker { jobs, busy: false }).collect(),
@@ -457,7 +496,7 @@ impl App {
     /// If this directory is in one of the lists of favorites of
     /// Tidal: which kind of favorite is it?
     fn collection(&self, path: &str) -> Option<&'static str> {
-        let (list, name) = path.strip_prefix(self.tidal_prefix.as_ref()?)?.split_once('/')?;
+        let (list, name) = path.strip_prefix(self.caps.tidal.as_ref()?)?.split_once('/')?;
         if name.contains('/') {
             return None;
         }
@@ -471,7 +510,7 @@ impl App {
 
     /// Is this a directory of Tidal (but not Tidal itself)?
     fn in_tidal(&self, path: &str) -> bool {
-        self.tidal_prefix.as_ref().is_some_and(|prefix| path.len() > prefix.len() && path.starts_with(prefix.as_str()))
+        self.caps.tidal.as_ref().is_some_and(|prefix| path.len() > prefix.len() && path.starts_with(prefix.as_str()))
     }
 
     /// What Tidal calls this artist.  If the artist was opened by
@@ -484,7 +523,7 @@ impl App {
             return Some(id.clone());
         }
 
-        let prefix = format!("{}Artist/", self.tidal_prefix.as_ref()?);
+        let prefix = format!("{}Artist/", self.caps.tidal.as_ref()?);
         self.all_entries(node)?.iter().find_map(|e| match e {
             Entry::Node { node: Node::Dir(path), .. } => {
                 let id = path.strip_prefix(&prefix)?.split('/').next()?;
@@ -495,12 +534,59 @@ impl App {
     }
 
     pub fn has_tidal(&self) -> bool {
-        self.tidal_prefix.is_some() || self.favorites.is_some()
+        self.caps.tidal.is_some() || self.favorites.is_some()
     }
 
-    /// Is it still unknown whether this MPD has Tidal?
-    pub fn looking_for_tidal(&self) -> bool {
-        self.tidal_prefix.is_none() && (!self.cache.contains_key(&Node::Root) || !self.probes.is_empty() || !self.probing.is_empty())
+    /// The streaming services of this MPD: the ones it is configured
+    /// to play, and those whose library is there.
+    pub fn services(&self) -> Vec<Service> {
+        Service::ALL
+            .into_iter()
+            .filter(|s| self.configured.contains(s) || self.caps.prefix(*s).is_some() || (*s == Service::Tidal && self.has_tidal()))
+            .collect()
+    }
+
+    /// Was the library of this service found among the directories?
+    pub fn has_library(&self, service: Service) -> bool {
+        self.caps.prefix(service).is_some()
+    }
+
+    /// The services whose library has not been found (yet).
+    fn missing(&self) -> Vec<Service> {
+        self.configured.iter().copied().filter(|s| !self.has_library(*s)).collect()
+    }
+
+    /// Is the library of this service still being looked for?
+    pub fn looking_for(&self, service: Service) -> bool {
+        self.missing().contains(&service) && (self.needs_root() || !self.probes.is_empty() || !self.probing.is_empty())
+    }
+
+    /// Is the top of the database not known, or out of date?
+    fn needs_root(&self) -> bool {
+        !self.cache.contains_key(&Node::Root) || self.stale.contains(&Node::Root) || self.inflight.contains(&Node::Root)
+    }
+
+    /// The tabs of this MPD: a service which it does not have has none.
+    pub fn tabs(&self) -> Vec<Tab> {
+        let services = self.services();
+        Tab::ALL.into_iter().filter(|t| t.service().is_none_or(|s| services.contains(&s))).collect()
+    }
+
+    /// The key which opens this tab, if there is one.
+    pub fn tab_key(&self, tab: Tab) -> Option<char> {
+        self.tabs().iter().position(|t| *t == tab).and_then(|i| Tab::KEYS.get(i)).copied()
+    }
+
+    /// Where one can search.
+    pub fn scopes(&self) -> Vec<Scope> {
+        Scope::choices(&self.services())
+    }
+
+    /// The tab after (or before) this one.
+    fn neighbor(&self, back: bool) -> Tab {
+        let tabs = self.tabs();
+        let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
+        tabs[(at + if back { tabs.len() - 1 } else { 1 }) % tabs.len()]
     }
 
     pub fn playlists(&self) -> View {
@@ -702,9 +788,9 @@ impl App {
             return Some(Job::Server);
         }
 
-        // where is Tidal?
-        if self.tidal_prefix.is_none() {
-            if self.needs(&Node::Root) && !self.cache.contains_key(&Node::Root) {
+        // where are Tidal and Qobuz?
+        if !self.missing().is_empty() {
+            if self.needs(&Node::Root) {
                 return Some(self.list_job(Node::Root));
             }
             while let Some(node) = self.probes.pop() {
@@ -721,7 +807,7 @@ impl App {
     fn list_job(&mut self, node: Node) -> Job {
         self.inflight.insert(node.clone());
         self.stale.remove(&node);
-        Job::List { node, caps: Caps { tidal: self.tidal_prefix.clone(), ids: self.ids } }
+        Job::List { node, caps: self.caps.clone() }
     }
 
     /// Gives the idle workers something to do.
@@ -893,7 +979,7 @@ impl App {
 
                 match result {
                     Ok(entries) => {
-                        self.find_tidal(&node, &entries);
+                        self.find_services(&node, &entries);
                         self.cache.insert(node.clone(), Ok(Arc::new(entries)));
                         self.refilter(&node);
                     }
@@ -1020,9 +1106,23 @@ impl App {
                 self.ctl(Ctl::Status);
             }
 
-            Event::Link(Ok(ids)) => {
+            Event::Link(Ok(linked)) => {
                 self.online = true;
-                self.ids = ids;
+                self.caps.ids = linked.ids;
+                if self.configured != linked.services {
+                    // another MPD than before, or another configuration:
+                    // its libraries are looked for again
+                    self.configured = linked.services;
+                    self.caps.tidal = None;
+                    self.caps.qobuz = None;
+                    self.probes.clear();
+                    for service in Service::ALL {
+                        self.paths[Tab::of(service).index()].clear();
+                    }
+                    if !self.tabs().contains(&self.tab) {
+                        self.tab = Tab::Queue;
+                    }
+                }
                 self.link_error.clear();
                 // whatever failed while MPD was away deserves another try
                 self.cache.retain(|_, v| v.is_ok());
@@ -1064,17 +1164,18 @@ impl App {
 
     /// Finds out where the Tidal plugin is: it is the directory which
     /// contains these.
-    fn find_tidal(&mut self, node: &Node, entries: &[Entry]) {
-        if self.tidal_prefix.is_some() {
+    fn find_services(&mut self, node: &Node, entries: &[Entry]) {
+        let missing = self.missing();
+        if missing.is_empty() {
             return;
         }
 
         let has = |name: &str| entries.iter().any(|e| matches!(e, Entry::Node { node: Node::Dir(_), label, .. } if label == name));
-        let is_tidal = has("Albums") && has("Artists") && has("Mixes");
+        let found = missing.iter().copied().find(|s| s.marks().into_iter().all(has));
 
-        let (prefix, root) = match node {
-            Node::Root if is_tidal => (String::new(), Node::Root),
-            Node::Root => {
+        let (service, prefix, root) = match (node, found) {
+            (Node::Root, Some(service)) => (service, String::new(), Node::Root),
+            (Node::Root, None) => {
                 self.probes = entries
                     .iter()
                     .filter_map(|e| match e {
@@ -1084,16 +1185,22 @@ impl App {
                     .collect();
                 return;
             }
-            Node::Dir(path) if is_tidal && !path.contains('/') => (format!("{path}/"), node.clone()),
+            (Node::Dir(path), Some(service)) if !path.contains('/') => (service, format!("{path}/"), node.clone()),
             _ => return,
         };
 
-        self.tidal_prefix = Some(prefix);
-        self.probes.clear();
-        self.labels.insert(root.clone(), "Tidal".to_owned());
-        self.paths[Tab::Tidal.index()] = vec![root];
-        // artists get more from Tidal now
-        self.invalidate(|n| matches!(n, Node::Artist { .. }));
+        match service {
+            Service::Tidal => self.caps.tidal = Some(prefix),
+            Service::Qobuz => self.caps.qobuz = Some(prefix),
+        }
+        if self.missing().is_empty() {
+            self.probes.clear();
+        }
+        self.labels.insert(root.clone(), service.name().to_owned());
+        self.paths[Tab::of(service).index()] = vec![root];
+        // artists get more from Tidal now, and what was listed before
+        // MPD could be asked for one place only may have been of both
+        self.invalidate(|n| matches!(n, Node::Artist { .. } | Node::Album { .. } | Node::Search(_)));
     }
 
     fn trim_cache(&mut self) {
@@ -1198,6 +1305,7 @@ impl App {
             Mode::Form { mut query, field } => {
                 // after the fields comes the scope, which is not typed
                 let last = Query::FIELDS.len();
+                let scopes = self.scopes();
                 match key.code {
                     KeyCode::Enter => self.search(query),
                     KeyCode::Esc => {}
@@ -1205,8 +1313,8 @@ impl App {
                     KeyCode::Up | KeyCode::BackTab => self.mode = Mode::Form { query, field: if field == 0 { last } else { field - 1 } },
                     _ if field == last => {
                         match key.code {
-                            KeyCode::Right | KeyCode::Char(' ') => query.scope = query.scope.next(),
-                            KeyCode::Left => query.scope = query.scope.next().next(),
+                            KeyCode::Right | KeyCode::Char(' ') => query.scope = turn(&scopes, query.scope, false),
+                            KeyCode::Left => query.scope = turn(&scopes, query.scope, true),
                             _ => {}
                         }
                         self.mode = Mode::Form { query, field };
@@ -1305,12 +1413,12 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char(c @ '0'..='9') => {
-                if let Some(tab) = Tab::ALL.iter().find(|t| t.key() == c) {
-                    self.go(*tab);
+                if let Some(tab) = self.tabs().into_iter().find(|t| self.tab_key(*t) == Some(c)) {
+                    self.go(tab);
                 }
             }
-            KeyCode::Tab => self.go(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
-            KeyCode::BackTab => self.go(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]),
+            KeyCode::Tab => self.go(self.neighbor(false)),
+            KeyCode::BackTab => self.go(self.neighbor(true)),
             KeyCode::Char('f') if ctrl => {
                 let query = match self.path().last() {
                     Some(Node::Search(query)) if self.tab == Tab::Search => query.clone(),
@@ -1669,8 +1777,8 @@ impl App {
                     // what is shown is what gets added
                     Some(commands) => (commands, label.clone()),
                     None => {
-                        let edition = if self.ids { edition } else { &Edition::Any };
-                        (vec![format!("{} position", Node::album_command("findadd", artist, album, edition))], label.clone())
+                        let edition = if self.caps.ids { edition } else { &Edition::Any };
+                        (vec![format!("{} position", Node::album_command("findadd", artist, album, edition, &self.caps))], label.clone())
                     }
                 },
                 Node::Search(_) => (songs(node)?, label.clone()),
@@ -1829,7 +1937,7 @@ impl App {
         let Some(song) = self.tidal_song() else {
             return;
         };
-        let Some(prefix) = self.tidal_prefix.clone() else {
+        let Some(prefix) = self.caps.tidal.clone() else {
             self.say("This MPD has no Tidal library", true);
             return;
         };
@@ -1847,7 +1955,7 @@ impl App {
             self.say("This song has no album", true);
             return;
         }
-        let node = Node::Album { artist: song.main_artist().to_owned(), album: song.album.clone(), edition: song.edition(self.ids) };
+        let node = Node::Album { artist: song.main_artist().to_owned(), album: song.album.clone(), edition: song.edition(self.caps.ids) };
         self.open(node, song.album);
     }
 
@@ -1869,7 +1977,7 @@ impl App {
     }
 
     /// Searches for the same in the next place: everywhere, the
-    /// local music, Tidal.
+    /// local music, each streaming service.
     fn cycle_scope(&mut self) {
         let query = match self.path().last() {
             Some(Node::Search(query)) if self.tab == Tab::Search => query.clone(),
@@ -1878,11 +1986,12 @@ impl App {
                 return;
             }
         };
-        let scope = query.scope.next();
-        if scope != Scope::All && !self.ids && !self.has_tidal() {
+        let scopes = self.scopes();
+        if !self.caps.ids && self.services().is_empty() {
             self.say("This MPD has only local music", true);
             return;
         }
+        let scope = turn(&scopes, query.scope, false);
         self.search(Query { scope, ..query });
     }
 
@@ -1947,6 +2056,9 @@ impl App {
     /// The album or artist which this list is about (or the album of
     /// the selected song) becomes a favorite, or not.
     fn favorite_page(&mut self) {
+        if self.qobuz_keeps_favorites() {
+            return;
+        }
         let node = self.node().filter(|_| self.tab.browses()).cloned();
         match node {
             Some(Node::Artist { ref name, .. }) => match self.artist_id(node.as_ref().unwrap()) {
@@ -1963,7 +2075,26 @@ impl App {
         }
     }
 
+    /// Is this key about something of Qobuz?  Then it says why
+    /// nothing happens: the plugin of MPD shows the favorites of
+    /// Qobuz, but can not change them.
+    fn qobuz_keeps_favorites(&mut self) -> bool {
+        let qobuz = match self.selected().filter(|_| self.tab.browses()) {
+            Some(Entry::Node { node: Node::Album { edition, .. }, .. }) => edition == Edition::Qobuz,
+            Some(Entry::Node { node: Node::Dir(path), .. }) => self.caps.qobuz.as_ref().is_some_and(|p| path.starts_with(p.as_str())),
+            Some(Entry::Node { .. }) => false,
+            _ => self.song_or_playing().is_some_and(|s| s.source().service() == Some(Service::Qobuz)),
+        };
+        if qobuz {
+            self.say("MPD shows your favorites in Qobuz, but can not change them yet", true);
+        }
+        qobuz
+    }
+
     fn favorite(&mut self) {
+        if self.qobuz_keeps_favorites() {
+            return;
+        }
         // an album or artist in a list
         if self.tab.browses() {
             match self.selected() {
