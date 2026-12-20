@@ -2336,10 +2336,18 @@ impl App {
         }
     }
 
+    /// Turns a way of playing (e.g. `random`) on or off, and says so:
+    /// the word in the corner is easy to miss.
     fn toggle(&mut self, option: &str, get: impl Fn(&Status) -> bool) {
-        if let Some(status) = &self.status {
-            self.run1(format!("{option} {}", if get(status) { 0 } else { 1 }));
+        let Some(on) = self.status.as_ref().map(|s| !get(s)) else {
+            return;
+        };
+        let mut said = option.to_owned();
+        if let Some(first) = said.get_mut(..1) {
+            first.make_ascii_uppercase();
         }
+        said.push_str(if on { " on" } else { " off" });
+        self.run(vec![format!("{option} {}", u8::from(on))], Some(said));
     }
 
     /// Asks MPD to look for changes: new files, or new favorites in Tidal.
