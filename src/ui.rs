@@ -960,15 +960,63 @@ fn failed(message: String) -> [Line<'static>; 2] {
     [Line::styled(message, red()), Line::styled("venus asks again in a while; R asks now", dim())]
 }
 
-fn facts(lines: &mut Vec<Line<'static>>, facts: &[(String, String)]) {
+/// Breaks a text into lines of at most this number of cells, between
+/// words where it can.
+fn wrapped(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+
+    for word in text.split_whitespace() {
+        let w = word.width();
+        if used > 0 && used + 1 + w <= max {
+            line.push(' ');
+            line.push_str(word);
+            used += 1 + w;
+            continue;
+        }
+        if used > 0 {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        // an address, for instance, is longer than a line
+        for c in word.chars() {
+            let cw = c.width().unwrap_or(0);
+            if used > 0 && used + cw > max {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(c);
+            used += cw;
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Names and values in two columns.  `max`: the number of cells there
+/// are; a value which is longer continues below itself.
+fn facts(lines: &mut Vec<Line<'static>>, facts: &[(String, String)], max: u16) {
     let w = facts.iter().map(|(name, _)| width(name)).max().unwrap_or(0) as usize + 2;
+    // too narrow for two columns: the paragraph breaks the lines
+    let room = (max as usize).saturating_sub(w);
     for (name, value) in facts {
-        lines.push(Line::from(vec![Span::styled(format!("{name:<w$}"), dim()), Span::raw(value.clone())]));
+        let label = Span::styled(format!("{name:<w$}"), dim());
+        if room < 12 {
+            lines.push(Line::from(vec![label, Span::raw(value.clone())]));
+            continue;
+        }
+        let mut parts = wrapped(value, room).into_iter();
+        lines.push(Line::from(vec![label, Span::raw(parts.next().unwrap_or_default())]));
+        lines.extend(parts.map(|part| Line::raw(format!("{:w$}{part}", ""))));
     }
 }
 
 /// Everything MPD says about this song.
-fn tags(app: &App, song: &Song, playing: bool) -> Vec<Line<'static>> {
+fn tags(app: &App, song: &Song, playing: bool, max: u16) -> Vec<Line<'static>> {
     let mut rows: Vec<(String, String)> = Vec::new();
     let mut row = |name: &str, value: String| {
         if !value.is_empty() {
@@ -1010,7 +1058,7 @@ fn tags(app: &App, song: &Song, playing: bool) -> Vec<Line<'static>> {
     }
 
     let mut lines = Vec::new();
-    facts(&mut lines, &rows);
+    facts(&mut lines, &rows, max);
     lines
 }
 
@@ -1034,7 +1082,7 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
     }
     if y < left.bottom() {
         let mut lines = vec![heading(if playing { "Playing" } else { "Song (esc: back to what is playing)" })];
-        lines.extend(tags(app, song, playing));
+        lines.extend(tags(app, song, playing, left.width));
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), Rect::new(left.x, y, left.width, left.bottom() - y));
     }
 
@@ -1055,7 +1103,7 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
             Found::Missing => lines.push(Line::styled("MusicBrainz does not know this album", dim())),
             Found::Failed(message) => lines.extend(failed(message)),
             Found::Ready(found) => {
-                facts(&mut lines, &found.facts);
+                facts(&mut lines, &found.facts, right.width);
                 if !found.review.is_empty() {
                     lines.push(Line::raw(""));
                     for paragraph in &found.review {
@@ -1077,7 +1125,7 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
                 if !credits.is_empty() {
                     lines.push(Line::raw(""));
                     lines.push(heading(&title));
-                    facts(&mut lines, credits);
+                    facts(&mut lines, credits, right.width);
                 }
             }
         }
@@ -1091,7 +1139,7 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
             Found::Missing => lines.push(Line::styled("MusicBrainz does not know this artist", dim())),
             Found::Failed(message) => lines.extend(failed(message)),
             Found::Ready(found) => {
-                facts(&mut lines, &found.facts);
+                facts(&mut lines, &found.facts, right.width);
                 if !found.bio.is_empty() {
                     if !found.facts.is_empty() {
                         lines.push(Line::raw(""));
@@ -1197,7 +1245,7 @@ fn server(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(status) = app.status.as_ref().filter(|s| !s.audio.is_empty()) {
         rows.extend(signal(status).into_iter().map(|(name, value)| (name.to_owned(), value)).filter(|(_, value)| !value.is_empty()));
     }
-    facts(&mut lines, &rows);
+    facts(&mut lines, &rows, right.width);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), right);
 }
 
@@ -1438,5 +1486,33 @@ fn pick(f: &mut Frame, app: &App, count: usize, sel: usize) {
             Style::new()
         };
         f.render_widget(Line::styled(format!(" {}", cell(name, inner.width.saturating_sub(1))), style), rect);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_values_continue_below_themselves() {
+        assert_eq!(wrapped("Lou Reed, David Bowie, Mick Ronson", 20), ["Lou Reed, David", "Bowie, Mick Ronson"]);
+        assert_eq!(wrapped("  one   two  ", 20), ["one two"]);
+        assert_eq!(wrapped("exactly ten", 11), ["exactly ten"]);
+        assert_eq!(wrapped("https://a.example/booklet.pdf", 10), ["https://a.", "example/bo", "oklet.pdf"]);
+        assert_eq!(wrapped("a https://a.example/b", 10), ["a", "https://a.", "example/b"]);
+        // wide characters take two cells
+        assert_eq!(wrapped("日本語 日本", 6), ["日本語", "日本"]);
+        assert_eq!(wrapped("", 10), [""]);
+
+        let rows = [("Role".to_owned(), "Lou Reed, David Bowie, Mick Ronson".to_owned()), ("Bass".to_owned(), "Herbie".to_owned())];
+        let text = |max: u16| {
+            let mut lines = Vec::new();
+            facts(&mut lines, &rows, max);
+            lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>()
+        };
+        assert_eq!(text(26), ["Role  Lou Reed, David", "      Bowie, Mick Ronson", "Bass  Herbie"]);
+        assert_eq!(text(80), ["Role  Lou Reed, David Bowie, Mick Ronson", "Bass  Herbie"]);
+        // no room for two columns
+        assert_eq!(text(12), ["Role  Lou Reed, David Bowie, Mick Ronson", "Bass  Herbie"]);
     }
 }
