@@ -18,7 +18,7 @@ well.
 | `6` | Qobuz | Discover (new releases, most streamed, press awards, Qobuzissime, ideal discography, playlists), your albums, artists, playlists, tracks |
 | `7` | Playlists | stored playlists, also those of Tidal; rename, delete, edit |
 | `8` | Search | albums, artists and songs: local, in all of Tidal and in all of Qobuz |
-| `9` | Lyrics | lyrics which follow the song |
+| `9` | Lyrics | lyrics which follow the song, from Tidal or lrclib.net |
 | `0` | Info | all tags of a song, its album (credits, label) and its artist (biography) |
 | | Server | outputs, replay gain, crossfade, statistics |
 
@@ -40,11 +40,12 @@ with none `5` is Playlists; with both, Server is reached with `Tab`.
   and what the DAC gets; from [MusicBrainz](https://musicbrainz.org)
   the release, label, genres and credits; from Wikipedia the biography
   of the artist, in your language (`VENUS_LANG=es`).  What is from
-  Qobuz is asked there instead (through MPD, which has the account):
-  the review of the album, its awards and booklet, who plays what in
-  the track, the biography and similar artists; where Qobuz has no
-  biography, MusicBrainz and Wikipedia are asked as well.  These are
-  asked only while the tab is open, like the lyrics.
+  Tidal or Qobuz is asked there instead (through MPD, which has the
+  account): the review of the album, who plays what in the track, the
+  biography and similar artists, and from Qobuz the label, awards and
+  booklet too; where they have no biography, MusicBrainz and Wikipedia
+  are asked as well.  These are asked only while the tab is open, like
+  the lyrics.
 - `t` narrows any list while you type.
 - `A` shows the whole album of a song, `e` everything of its artist,
   `r` a radio of songs like it (Tidal).
@@ -150,11 +151,13 @@ do not come through it, so they are missing or approximate here:
   singles from Qobuz.  Such an MPD also asks Qobuz when only the local
   music is wanted (and then leaves out what Qobuz answers), so opening
   a local album can take a few seconds the first time.
-- Without the command `qobuzinfo`, Info asks MusicBrainz and Wikipedia
-  about the music of Qobuz as well, by the names of album and artist.
+- Without the commands `tidalinfo` and `qobuzinfo`, Info asks
+  MusicBrainz and Wikipedia about the music of Tidal and Qobuz as
+  well, by the names of album and artist, and Lyrics asks lrclib.net
+  only.
+- Tidal's reviews and biographies are in English, Qobuz's in the
+  language of the account.
 - The favorites in Qobuz are shown, but can not be changed.
-- Tidal's reviews, biographies, credits and lyrics; Info uses
-  MusicBrainz and Wikipedia instead, Lyrics uses lrclib.net.
 
 ## License
 

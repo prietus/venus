@@ -7,11 +7,14 @@ use serde_json::Value;
 use crate::model::Song;
 
 const BASE: &str = "https://lrclib.net/api";
+const SOURCE: &str = "lrclib.net";
 
 pub struct Lyrics {
     /// Each line with the second at which it begins, if that is known.
     pub lines: Vec<(Option<f32>, String)>,
     pub instrumental: bool,
+    /// Who has them, e.g. `lrclib.net`.
+    pub source: String,
 }
 
 impl Lyrics {
@@ -53,15 +56,38 @@ fn from_json(v: &Value) -> Option<Lyrics> {
     if let Some(text) = v["syncedLyrics"].as_str().filter(|t| !t.trim().is_empty()) {
         let lines = parse_lrc(text);
         if !lines.is_empty() {
-            return Some(Lyrics { lines, instrumental: false });
+            return Some(Lyrics { lines, instrumental: false, source: SOURCE.to_owned() });
         }
     }
     if let Some(text) = v["plainLyrics"].as_str().filter(|t| !t.trim().is_empty()) {
         let lines = text.lines().map(|l| (None, l.trim().to_owned())).collect();
-        return Some(Lyrics { lines, instrumental: false });
+        return Some(Lyrics { lines, instrumental: false, source: SOURCE.to_owned() });
     }
     if v["instrumental"].as_bool() == Some(true) {
-        return Some(Lyrics { lines: Vec::new(), instrumental: true });
+        return Some(Lyrics { lines: Vec::new(), instrumental: true, source: SOURCE.to_owned() });
+    }
+    None
+}
+
+/// Reads the response of the command `tidalinfo lyrics` of MPD: the
+/// lines with their times (`synced`) if Tidal knows them, else
+/// without (`text`).
+pub fn from_mpd(pairs: &[(String, String)]) -> Option<Lyrics> {
+    let all = |name: &str| pairs.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+    let source = match pairs.iter().find(|(k, _)| k == "provider") {
+        Some((_, provider)) if provider.eq_ignore_ascii_case("musixmatch") => "Musixmatch, in Tidal".to_owned(),
+        Some((_, provider)) => format!("{provider}, in Tidal"),
+        None => "Tidal".to_owned(),
+    };
+
+    let lines = parse_lrc(&all("synced").join("\n"));
+    if !lines.is_empty() {
+        return Some(Lyrics { lines, instrumental: false, source });
+    }
+    let text = all("text");
+    if text.iter().any(|l| !l.trim().is_empty()) {
+        let lines = text.into_iter().map(|l| (None, l.trim().to_owned())).collect();
+        return Some(Lyrics { lines, instrumental: false, source });
     }
     None
 }
@@ -148,6 +174,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn from_tidal() {
+        let pairs = |lines: &[&str]| -> Vec<(String, String)> {
+            lines.iter().map(|l| l.split_once(": ").unwrap()).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+        };
+
+        let synced = from_mpd(&pairs(&[
+            "provider: MUSIXMATCH",
+            "synced: [00:03.94] Satellite's gone",
+            "synced: [00:15.78] up to the skies",
+            "text: Satellite's gone",
+            "text: up to the skies",
+        ]))
+        .unwrap();
+        assert!(synced.synced());
+        assert_eq!(synced.lines, [(Some(3.94), "Satellite's gone".to_owned()), (Some(15.78), "up to the skies".to_owned())]);
+        assert_eq!(synced.source, "Musixmatch, in Tidal");
+
+        let plain = from_mpd(&pairs(&["provider: Somebody", "text: one", "text: ", "text: two"])).unwrap();
+        assert!(!plain.synced());
+        assert_eq!(plain.lines, [(None, "one".to_owned()), (None, String::new()), (None, "two".to_owned())]);
+        assert_eq!(plain.source, "Somebody, in Tidal");
+
+        // Tidal has no lyrics of this song
+        assert!(from_mpd(&[]).is_none());
+        assert!(from_mpd(&pairs(&["provider: MUSIXMATCH"])).is_none());
+    }
+
+    #[test]
     fn lrc() {
         let lines = parse_lrc("[ar:Somebody]\n[00:12.50] one\n[01:00.00][00:30.00]again\n[00:20.00]\nno time");
         let times: Vec<f32> = lines.iter().map(|l| l.0.unwrap()).collect();
@@ -156,7 +210,7 @@ mod tests {
         assert_eq!(lines[1].1, "");
         assert_eq!(lines[3].1, "again");
 
-        let lyrics = Lyrics { lines, instrumental: false };
+        let lyrics = Lyrics { lines, instrumental: false, source: SOURCE.to_owned() };
         assert!(lyrics.synced());
         assert_eq!(lyrics.current(5.0), None);
         assert_eq!(lyrics.current(12.5), Some(0));

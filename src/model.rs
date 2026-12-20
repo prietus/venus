@@ -80,6 +80,11 @@ impl Service {
         }
     }
 
+    /// The service which this song is played from.
+    pub fn of_uri(uri: &str) -> Option<Service> {
+        Service::ALL.into_iter().find(|s| uri.starts_with(s.scheme()))
+    }
+
     /// How the URIs of its songs begin.  MPD tells the ones it plays
     /// (`urlhandlers`): those of the plugins which are configured.
     pub fn scheme(self) -> &'static str {
@@ -110,8 +115,10 @@ pub struct Caps {
     pub ids: bool,
     /// Does it know the ids of Qobuz's?
     pub qobuz_ids: bool,
-    /// Does it tell what Qobuz knows about an album, an artist and a
-    /// track (the command `qobuzinfo`)?
+    /// Does it tell what Tidal knows about an album, an artist and a
+    /// track, and the lyrics (the command `tidalinfo`)?
+    pub tidal_info: bool,
+    /// The same for Qobuz (`qobuzinfo`), but lyrics.
     pub qobuz_info: bool,
 }
 
@@ -119,6 +126,14 @@ pub struct Caps {
 const QOBUZ_COMMENTS: [&str; 2] = ["QOBUZ", "QOBUZ HI-RES"];
 
 impl Caps {
+    /// Does MPD tell what this service knows (see [`crate::streaming`])?
+    pub fn info(&self, service: Service) -> bool {
+        match service {
+            Service::Tidal => self.tidal_info,
+            Service::Qobuz => self.qobuz_info,
+        }
+    }
+
     pub fn prefix(&self, service: Service) -> Option<&str> {
         match service {
             Service::Tidal => self.tidal.as_deref(),
@@ -535,6 +550,15 @@ impl Song {
     }
 
     /// `ids`: does MPD tell which albums are from Tidal?
+    /// The service this song is from, with what it calls the album
+    /// and its main artist; either is empty if MPD does not tell.
+    pub fn ids(&self) -> Option<(Service, &str, &str)> {
+        match self.source().service()? {
+            Service::Tidal => Some((Service::Tidal, &self.album_id, self.main_artist_id())),
+            Service::Qobuz => Some((Service::Qobuz, &self.qobuz_album_id, &self.qobuz_artist_id)),
+        }
+    }
+
     pub fn edition(&self, ids: bool) -> Edition {
         if !self.album_id.is_empty() {
             Edition::Tidal(self.album_id.clone())

@@ -897,8 +897,13 @@ fn playing(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn lyrics(f: &mut Frame, area: Rect, app: &App, status: Option<&Status>) {
+    // who has them, once they are found
+    let source = match app.lyrics() {
+        Found::Ready(found) => found.source.clone(),
+        _ => String::new(),
+    };
     f.render_widget(
-        Line::from(vec![Span::styled("  Lyrics", bold()), Span::styled("   lrclib.net", dim())]),
+        Line::from(vec![Span::styled("  Lyrics", bold()), Span::styled(format!("   {source}"), dim())]),
         Rect::new(area.x, area.y, area.width, 1),
     );
     if area.height <= 2 || area.width <= 4 {
@@ -1113,7 +1118,7 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
                     lines.push(Line::styled(found.source.clone(), dim()));
                 }
 
-                // of this track where Qobuz tells, else of the album
+                // of this track where Tidal or Qobuz tells, else of the album
                 let track = subject.credits_key().and_then(|k| match app.track_credits(&k) {
                     Found::Ready(credits) => Some(credits),
                     _ => None,

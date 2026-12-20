@@ -1,9 +1,9 @@
-//! What Qobuz knows about an album, an artist and a track.  venus has
-//! no account there: MPD has, and tells with its command `qobuzinfo`
-//! (see prietus/mpd-streaming).
+//! What Tidal and Qobuz know about an album, an artist and a track.
+//! venus has no account there: MPD has, and tells with its commands
+//! `tidalinfo` and `qobuzinfo` (see prietus/mpd-streaming).
 
 use crate::meta::{AlbumInfo, ArtistInfo};
-use crate::model::{fmt_audio, fmt_time};
+use crate::model::{Service, fmt_audio, fmt_time};
 use crate::mpd::quote;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,17 +11,48 @@ pub enum Kind {
     Album,
     Artist,
     Track,
+    /// Only Tidal has them.
+    Lyrics,
 }
 
 impl Kind {
     /// `id`: of the album or the artist; a track may be its URI.
-    pub fn command(self, id: &str) -> String {
+    pub fn command(self, service: Service, id: &str) -> String {
+        let verb = verb(service);
         let kind = match self {
             Kind::Album => "album",
             Kind::Artist => "artist",
             Kind::Track => "track",
+            Kind::Lyrics => "lyrics",
         };
-        format!("qobuzinfo {kind} {}", quote(id))
+        format!("{verb} {kind} {}", quote(id))
+    }
+}
+
+/// The command of MPD which tells what this service knows.
+pub fn verb(service: Service) -> &'static str {
+    match service {
+        Service::Tidal => "tidalinfo",
+        Service::Qobuz => "qobuzinfo",
+    }
+}
+
+/// How Tidal calls its qualities.
+fn quality(name: &str) -> &str {
+    match name {
+        "HI_RES_LOSSLESS" | "HI_RES" => "Better than CD quality",
+        "LOSSLESS" => "CD quality",
+        "HIGH" => "AAC, 320 kbit/s",
+        "LOW" => "AAC, 96 kbit/s",
+        other => other,
+    }
+}
+
+/// `TiVo, in Tidal`.
+fn credit(source: &str, service: Service) -> String {
+    match source {
+        "" => service.name().to_owned(),
+        source => format!("{source}, in {}", service.name()),
     }
 }
 
@@ -52,8 +83,8 @@ fn count(n: &str, thing: &str) -> String {
     }
 }
 
-/// Reads the response of `qobuzinfo album`.
-pub fn album(pairs: &[(String, String)]) -> AlbumInfo {
+/// Reads the response of `tidalinfo album` or `qobuzinfo album`.
+pub fn album(service: Service, pairs: &[(String, String)]) -> AlbumInfo {
     let mut info = AlbumInfo::default();
     let mut fact = |name: &str, value: String| {
         if !value.trim().is_empty() {
@@ -76,7 +107,9 @@ pub fn album(pairs: &[(String, String)]) -> AlbumInfo {
     }
     fact("Size", size);
 
-    fact("Best quality", fmt_audio(one(pairs, "audio")));
+    // Qobuz tells the format, Tidal the name of a quality
+    let audio = fmt_audio(one(pairs, "audio"));
+    fact("Best quality", if audio.is_empty() { quality(one(pairs, "quality")).to_owned() } else { audio });
     fact("Awards", all(pairs, "award").collect::<Vec<_>>().join(", "));
     for booklet in all(pairs, "booklet") {
         fact("Booklet", booklet.to_owned());
@@ -85,28 +118,25 @@ pub fn album(pairs: &[(String, String)]) -> AlbumInfo {
     fact("Copyright", one(pairs, "copyright").to_owned());
 
     info.review = all(pairs, "description").map(str::to_owned).collect();
-    info.source = "Qobuz".to_owned();
+    info.source = credit(one(pairs, "source"), service);
     info
 }
 
-/// Reads the response of `qobuzinfo artist`.
-pub fn artist(pairs: &[(String, String)]) -> ArtistInfo {
+/// Reads the response of `tidalinfo artist` or `qobuzinfo artist`.
+pub fn artist(service: Service, pairs: &[(String, String)]) -> ArtistInfo {
     let mut info = ArtistInfo::default();
     let releases = count(one(pairs, "albums"), "release");
     if !releases.is_empty() {
-        info.facts.push(("In Qobuz".to_owned(), releases));
+        info.facts.push((format!("In {}", service.name()), releases));
     }
 
     info.bio = all(pairs, "biography").collect::<Vec<_>>().join("\n");
-    info.bio_source = match one(pairs, "source") {
-        "" => "Qobuz".to_owned(),
-        source => format!("{source}, in Qobuz"),
-    };
+    info.bio_source = credit(one(pairs, "source"), service);
     info.similar = all(pairs, "similar").map(str::to_owned).collect();
     info
 }
 
-/// Reads the response of `qobuzinfo track`: who did what, as role and
+/// Reads the response of `tidalinfo track` or `qobuzinfo track`: who did what, as role and
 /// names, like the credits of [`AlbumInfo`].
 pub fn credits(pairs: &[(String, String)]) -> Vec<(String, String)> {
     let mut credits: Vec<(String, String)> = Vec::new();
@@ -159,14 +189,16 @@ mod tests {
 
     #[test]
     fn commands() {
-        assert_eq!(Kind::Album.command("0886444350747"), "qobuzinfo album \"0886444350747\"");
-        assert_eq!(Kind::Artist.command("6760"), "qobuzinfo artist \"6760\"");
-        assert_eq!(Kind::Track.command("qobuz://track/1"), "qobuzinfo track \"qobuz://track/1\"");
+        assert_eq!(Kind::Album.command(Service::Qobuz, "0886444350747"), "qobuzinfo album \"0886444350747\"");
+        assert_eq!(Kind::Artist.command(Service::Qobuz, "6760"), "qobuzinfo artist \"6760\"");
+        assert_eq!(Kind::Track.command(Service::Qobuz, "qobuz://track/1"), "qobuzinfo track \"qobuz://track/1\"");
+        assert_eq!(Kind::Album.command(Service::Tidal, "655910"), "tidalinfo album \"655910\"");
+        assert_eq!(Kind::Lyrics.command(Service::Tidal, "tidal://track/1"), "tidalinfo lyrics \"tidal://track/1\"");
     }
 
     #[test]
     fn an_album() {
-        let info = album(&pairs(&[
+        let info = album(Service::Qobuz, &pairs(&[
             "title: Kind of Blue (Mono)",
             "artist: Miles Davis",
             "QOBUZ_ARTISTID: 6760",
@@ -199,18 +231,47 @@ mod tests {
         assert_eq!(info.source, "Qobuz");
         assert!(info.credits.is_empty());
 
-        let boxed = album(&pairs(&["type: boxset", "tracks: 38", "discs: 5", "duration: 19975"]));
+        let boxed = album(Service::Qobuz, &pairs(&["type: boxset", "tracks: 38", "discs: 5", "duration: 19975"]));
         assert_eq!(fact(&boxed.facts, "Size"), "38 tracks on 5 discs · 5:32:55");
         assert_eq!(boxed.facts.len(), 2);
         assert!(boxed.review.is_empty());
 
-        assert_eq!(fact(&album(&pairs(&["tracks: 1"])).facts, "Size"), "1 track");
-        assert!(album(&[]).facts.is_empty());
+        assert_eq!(fact(&album(Service::Qobuz, &pairs(&["tracks: 1"])).facts, "Size"), "1 track");
+        assert!(album(Service::Qobuz, &[]).facts.is_empty());
+    }
+
+    #[test]
+    fn an_album_of_tidal() {
+        let info = album(Service::Tidal, &pairs(&[
+            "title: Kind Of Blue",
+            "artist: Miles Davis",
+            "TIDAL_ARTISTID: 55",
+            "date: 1959-08-17",
+            "type: album",
+            "tracks: 5",
+            "discs: 1",
+            "duration: 2726",
+            "quality: HI_RES_LOSSLESS",
+            "upc: 5099749522428",
+            "copyright: Originally released 1959",
+            "source: TiVo",
+            "description: It towers above its peers.",
+        ]));
+        assert_eq!(fact(&info.facts, "Type"), "Album");
+        assert_eq!(fact(&info.facts, "Size"), "5 tracks · 45:26");
+        assert_eq!(fact(&info.facts, "Best quality"), "Better than CD quality");
+        assert_eq!(fact(&info.facts, "Label"), "");
+        assert_eq!(info.review, ["It towers above its peers."]);
+        assert_eq!(info.source, "TiVo, in Tidal");
+
+        assert_eq!(fact(&album(Service::Tidal, &pairs(&["quality: LOSSLESS"])).facts, "Best quality"), "CD quality");
+        assert_eq!(fact(&album(Service::Tidal, &pairs(&["quality: SOMETHING_NEW"])).facts, "Best quality"), "SOMETHING_NEW");
+        assert_eq!(album(Service::Tidal, &[]).source, "Tidal");
     }
 
     #[test]
     fn an_artist() {
-        let info = artist(&pairs(&[
+        let info = artist(Service::Qobuz, &pairs(&[
             "name: Miles Davis",
             "albums: 5902",
             "image: https://static.qobuz.com/images/artists/covers/large/33.jpg",
@@ -228,8 +289,13 @@ mod tests {
         assert_eq!(info.bio_source, "Rovi, in Qobuz");
         assert_eq!(info.similar, ["Sonny Rollins", "John Coltrane"]);
 
-        let bare = artist(&pairs(&["name: Nobody"]));
+        let bare = artist(Service::Qobuz, &pairs(&["name: Nobody"]));
         assert!(bare.facts.is_empty() && bare.bio.is_empty() && bare.similar.is_empty());
+
+        let tidal = artist(Service::Tidal, &pairs(&["name: Lou Reed", "source: TiVo", "biography: One.", "similar: John Cale", "TIDAL_ARTISTID: 9"]));
+        assert!(tidal.facts.is_empty());
+        assert_eq!((tidal.bio.as_str(), tidal.bio_source.as_str()), ("One.", "TiVo, in Tidal"));
+        assert_eq!(tidal.similar, ["John Cale"]);
     }
 
     #[test]

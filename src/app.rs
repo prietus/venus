@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::lyrics::Lyrics;
 use crate::meter_art::MeterArt;
 use crate::meta::{AlbumInfo, ArtistInfo};
-use crate::qobuz::Kind;
+use crate::streaming::Kind;
 use crate::model::{Caps, Edition, Entry, Node, PlayState, Query, Scope, Server, Service, Song, Status};
 use crate::mpd::quote;
 use crate::vu::Meter;
@@ -178,15 +178,15 @@ pub struct Subject {
 }
 
 impl Subject {
-    /// Each edition of an album in Qobuz is an album of its own.
+    /// Each edition of an album in Tidal or Qobuz is an album of its own.
     pub fn album_key(&self) -> Option<String> {
         (!self.song.album.is_empty())
-            .then(|| format!("{}\u{1f}{}\u{1f}{}", self.song.main_artist(), self.song.album, self.song.qobuz_album_id))
+            .then(|| format!("{}\u{1f}{}\u{1f}{}", self.song.main_artist(), self.song.album, self.song.ids().map_or("", |ids| ids.1)))
     }
 
-    /// Qobuz knows who did what in each of its tracks.
+    /// Tidal and Qobuz know who did what in each of their tracks.
     pub fn credits_key(&self) -> Option<String> {
-        self.song.uri.starts_with(Service::Qobuz.scheme()).then(|| self.song.uri.clone())
+        Service::of_uri(&self.song.uri).map(|_| self.song.uri.clone())
     }
 
     pub fn artist_key(&self) -> Option<String> {
@@ -270,11 +270,11 @@ pub struct App {
     lyrics: Lookups<Lyrics>,
     album_info: Lookups<AlbumInfo>,
     artist_info: Lookups<ArtistInfo>,
-    /// Who did what in a track of Qobuz, by the URI of the song.
+    /// Who did what in a track of Tidal or Qobuz, by the URI of the song.
     track_info: Lookups<Vec<(String, String)>>,
-    /// What to ask Qobuz for the Info tab: the kind, the id, and the
-    /// key and the song of the lookup.
-    qobuz_wanted: VecDeque<(Kind, String, String, Song)>,
+    /// What to ask Tidal or Qobuz for the Info and Lyrics tabs: the
+    /// kind, the id, and the key and the song of the lookup.
+    info_wanted: VecDeque<(Service, Kind, String, String, Song)>,
     /// Whom the lookups of the Info tab are asking, by their slot.
     info_asking: HashMap<String, &'static str>,
     /// For what could not be looked up: how often in a row, and when
@@ -379,7 +379,7 @@ impl App {
             album_info: HashMap::new(),
             artist_info: HashMap::new(),
             track_info: HashMap::new(),
-            qobuz_wanted: VecDeque::new(),
+            info_wanted: VecDeque::new(),
             info_asking: HashMap::new(),
             info_retry: HashMap::new(),
             pinned: None,
@@ -777,8 +777,8 @@ impl App {
         if let Some((uri, label, page)) = self.resolve_wanted.pop_front() {
             return Some(Job::Resolve { uri, label, page });
         }
-        if let Some((kind, id, key, song)) = self.qobuz_wanted.pop_front() {
-            return Some(Job::Qobuz { kind, id, key, song: Box::new(song) });
+        if let Some((service, kind, id, key, song)) = self.info_wanted.pop_front() {
+            return Some(Job::Info { service, kind, id, key, song: Box::new(song) });
         }
 
         if let Some(node) = self.path().iter().rev().find(|n| self.needs(n)).cloned() {
@@ -877,6 +877,16 @@ impl App {
             self.lyrics.clear();
         }
         self.lyrics.insert(song.uri.clone(), None);
+        // Tidal has the lyrics of many of its songs
+        if self.caps.tidal_info && Service::of_uri(&song.uri) == Some(Service::Tidal) {
+            self.info_wanted.push_back((Service::Tidal, Kind::Lyrics, song.uri.clone(), song.uri.clone(), song));
+        } else {
+            self.ask_world_lyrics(song);
+        }
+    }
+
+    /// Asks lrclib.net for the lyrics of a song.
+    fn ask_world_lyrics(&mut self, song: Song) {
         let events = self.events.clone();
         tokio::task::spawn_blocking(move || {
             let result = crate::lyrics::fetch(&song);
@@ -926,36 +936,42 @@ impl App {
             self.dirty = true;
         }
 
-        // Qobuz knows its own music by its ids; the rest is looked
-        // up by name
-        let qobuz = self.caps.qobuz_info;
+        // Tidal and Qobuz know their own music by its ids, where MPD
+        // can ask them; the rest is looked up by name
+        let (service, album_id, artist_id) = match song.ids().filter(|ids| self.caps.info(ids.0)) {
+            Some((service, album, artist)) => (Some(service), album.to_owned(), artist.to_owned()),
+            None => (None, String::new(), String::new()),
+        };
 
         if let Some(key) = subject.album_key().filter(|k| !self.album_info.contains_key(k)) {
             self.album_info.insert(key.clone(), None);
-            if qobuz && !song.qobuz_album_id.is_empty() {
-                self.info_asking.insert(format!("album\t{key}"), "Qobuz");
-                self.qobuz_wanted.push_back((Kind::Album, song.qobuz_album_id.clone(), key, song.clone()));
-            } else {
-                self.ask_world_album(key, song.clone());
+            match service.filter(|_| !album_id.is_empty()) {
+                Some(service) => {
+                    self.info_asking.insert(format!("album\t{key}"), service.name());
+                    self.info_wanted.push_back((service, Kind::Album, album_id, key, song.clone()));
+                }
+                None => self.ask_world_album(key, song.clone()),
             }
         }
 
         if let Some(key) = subject.artist_key().filter(|k| !self.artist_info.contains_key(k)) {
             self.artist_info.insert(key.clone(), None);
-            if qobuz && !song.qobuz_artist_id.is_empty() {
-                self.info_asking.insert(format!("artist\t{key}"), "Qobuz");
-                self.qobuz_wanted.push_back((Kind::Artist, song.qobuz_artist_id.clone(), key, song.clone()));
-            } else {
-                self.ask_world_artist(key, song.clone(), None);
+            match service.filter(|_| !artist_id.is_empty()) {
+                Some(service) => {
+                    self.info_asking.insert(format!("artist\t{key}"), service.name());
+                    self.info_wanted.push_back((service, Kind::Artist, artist_id, key, song.clone()));
+                }
+                None => self.ask_world_artist(key, song.clone(), None),
             }
         }
 
-        if let Some(key) = subject.credits_key().filter(|k| qobuz && !self.track_info.contains_key(k)) {
+        let credits = subject.credits_key().filter(|k| !self.track_info.contains_key(k));
+        if let (Some(key), Some(service)) = (credits, Service::of_uri(&song.uri).filter(|s| self.caps.info(*s))) {
             if self.track_info.len() > 200 {
                 self.track_info.clear();
             }
             self.track_info.insert(key.clone(), None);
-            self.qobuz_wanted.push_back((Kind::Track, key.clone(), key, song));
+            self.info_wanted.push_back((service, Kind::Track, key.clone(), key, song));
         }
     }
 
@@ -970,7 +986,7 @@ impl App {
     }
 
     /// Asks MusicBrainz and Wikipedia about an artist.  `known`: what
-    /// Qobuz says, if it has no biography.
+    /// Tidal or Qobuz says, if it has no biography.
     fn ask_world_artist(&mut self, key: String, song: Song, known: Option<ArtistInfo>) {
         self.info_asking.insert(format!("artist\t{key}"), "MusicBrainz and Wikipedia");
         let (events, lang) = (self.events.clone(), self.lang.clone());
@@ -1184,6 +1200,7 @@ impl App {
                 self.online = true;
                 self.caps.ids = linked.ids;
                 self.caps.qobuz_ids = linked.qobuz_ids;
+                self.caps.tidal_info = linked.tidal_info;
                 self.caps.qobuz_info = linked.qobuz_info;
                 if self.configured != linked.services {
                     // another MPD than before, or another configuration:
@@ -1227,30 +1244,37 @@ impl App {
             Event::Lyrics(uri, result) => {
                 self.lyrics.insert(uri, Some(result.map(|found| found.map(Arc::new))));
             }
-            Event::QobuzInfo { worker, kind, key, song, result } => {
+            Event::ServiceInfo { worker, service, kind, key, song, result } => {
                 self.workers[worker].busy = false;
                 match kind {
                     Kind::Album => match result {
                         Ok(pairs) => {
                             self.info_done(format!("album\t{key}"), false);
-                            self.album_info.insert(key, Some(Ok(Some(Arc::new(crate::qobuz::album(&pairs))))));
+                            self.album_info.insert(key, Some(Ok(Some(Arc::new(crate::streaming::album(service, &pairs))))));
                         }
-                        // Qobuz can not be reached, or MPD has lost
-                        // it: somebody else may know the album
+                        // the service can not be reached, or MPD has
+                        // lost it: somebody else may know the album
                         Err(_) => self.ask_world_album(key, *song),
                     },
-                    Kind::Artist => match result.ok().map(|pairs| crate::qobuz::artist(&pairs)) {
+                    Kind::Artist => match result.ok().map(|pairs| crate::streaming::artist(service, &pairs)) {
                         Some(found) if !found.bio.is_empty() => {
                             self.info_done(format!("artist\t{key}"), false);
                             self.artist_info.insert(key, Some(Ok(Some(Arc::new(found)))));
                         }
-                        // Qobuz has no biography of many artists
+                        // they have no biography of many artists
                         found => self.ask_world_artist(key, *song, found),
                     },
                     Kind::Track => {
-                        let credits = result.ok().map(|pairs| crate::qobuz::credits(&pairs)).filter(|c| !c.is_empty());
+                        let credits = result.ok().map(|pairs| crate::streaming::credits(&pairs)).filter(|c| !c.is_empty());
                         self.track_info.insert(key, Some(Ok(credits.map(Arc::new))));
                     }
+                    Kind::Lyrics => match result.ok().and_then(|pairs| crate::lyrics::from_mpd(&pairs)) {
+                        Some(found) => {
+                            self.lyrics.insert(key, Some(Ok(Some(Arc::new(found)))));
+                        }
+                        // Tidal has none: somebody else may have them
+                        None => self.ask_world_lyrics(*song),
+                    },
                 }
             }
             Event::AlbumInfo(key, result) => {
@@ -2345,7 +2369,7 @@ impl App {
         self.album_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
         self.artist_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
         self.track_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
-        self.qobuz_wanted.clear();
+        self.info_wanted.clear();
         self.info_retry.clear();
         self.server_wanted = true;
         self.favorites_wanted = true;
