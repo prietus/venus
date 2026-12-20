@@ -741,6 +741,10 @@ fn progress(status: &Status, max: u16) -> Vec<Span<'static>> {
 /// What is played and what becomes of it on the way to the DAC, as
 /// rows of a table; a value is empty where MPD does not tell.
 fn signal(status: &Status) -> [(&'static str, String); 3] {
+    if let Some(name) = status.closed_output() {
+        let nothing = format!("nothing: MPD can not open \"{name}\"");
+        return [("Decoded as", fmt_audio(&status.audio)), ("To the DAC", nothing), ("Bit-perfect", String::new())];
+    }
     let device = status.device_audio();
     [
         ("Decoded as", if device.is_empty() { String::new() } else { fmt_audio(&status.audio) }),
@@ -771,6 +775,10 @@ fn quality(song: &Song, status: &Status) -> Vec<Span<'static>> {
     // only where MPD says so: it alone knows what the device gets
     if status.bit_perfect() == Some(true) {
         spans.push(Span::styled("✓\u{a0}bit-perfect  ", Style::new().fg(Color::Green)));
+    }
+    // MPD plays, but not where it is heard
+    if status.closed_output().is_some() {
+        spans.push(Span::styled("✗\u{a0}no\u{a0}output  ", red()));
     }
     if status.bitrate > 0 {
         // kept in one piece where the line is wrapped

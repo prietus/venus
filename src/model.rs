@@ -874,6 +874,9 @@ impl Status {
     /// Does a device get the samples of the song as its decoder made
     /// them?  `None` where MPD does not tell, or no output is open.
     pub fn bit_perfect(&self) -> Option<bool> {
+        if self.closed_output().is_some() {
+            return None;
+        }
         let told: Vec<bool> = self.outputs.iter().filter(|o| o.enabled).filter_map(|o| o.bit_perfect).collect();
         // a pipe for a meter next to the DAC is never bit-perfect,
         // and need not be
@@ -881,11 +884,34 @@ impl Status {
     }
 
     /// The format in which the device gets the audio: that of the
-    /// one which gets it untouched, else of the first which is open.
-    /// Empty where MPD does not tell.
+    /// one which gets it untouched, else of the first which is open
+    /// and plays, else of the first which is open.  Empty where MPD
+    /// does not tell.
     pub fn device_audio(&self) -> &str {
         let open = || self.outputs.iter().filter(|o| o.enabled && !o.audio.is_empty());
-        open().find(|o| o.bit_perfect == Some(true)).or_else(|| open().next()).map_or("", |o| o.audio.as_str())
+        open()
+            .find(|o| o.bit_perfect == Some(true))
+            .or_else(|| open().find(|o| o.plays()))
+            .or_else(|| open().next())
+            .map_or("", |o| o.audio.as_str())
+    }
+
+    /// The name of the output which should be playing, but which MPD
+    /// could not open (e.g. the DAC is switched off): nothing is
+    /// heard, though MPD plays on into a pipe for a meter.  Only
+    /// where MPD tells which outputs are open.
+    pub fn closed_output(&self) -> Option<&str> {
+        if self.state != PlayState::Play {
+            return None;
+        }
+        let on = || self.outputs.iter().filter(|o| o.enabled);
+        let heard = on().any(|o| o.plays() && !o.audio.is_empty());
+        // while none is open, MPD may just not tell
+        let told = on().any(|o| !o.audio.is_empty());
+        if heard || !told {
+            return None;
+        }
+        on().find(|o| o.plays()).map(|o| o.name.as_str())
     }
 
     /// The position in the song right now.
@@ -909,6 +935,17 @@ pub struct Output {
     pub audio: String,
     /// What MPD says about the way to the device, if it says.
     pub bit_perfect: Option<bool>,
+}
+
+/// The outputs which copy the audio somewhere instead of playing it.
+const TAPS: [&str; 4] = ["fifo", "pipe", "null", "recorder"];
+
+impl Output {
+    /// Is this where the music is heard, as opposed to a pipe for a
+    /// meter or a file?
+    pub fn plays(&self) -> bool {
+        !TAPS.contains(&self.plugin.as_str())
+    }
 }
 
 /// What the server is and can do.
@@ -1028,6 +1065,48 @@ mod tests {
         assert_eq!(status.device_audio(), "");
         status.outputs.clear();
         assert_eq!(status.bit_perfect(), None);
+    }
+
+    #[test]
+    fn a_dac_which_is_not_there() {
+        // MPD plays on into the pipe of the meter, and nothing is heard
+        let mut status = Status::parse(&pairs("state: play\naudio: 176400:32:2"));
+        status.outputs = parse_outputs(&pairs(
+            "outputid: 0\noutputname: DAC\nplugin: alsa\noutputenabled: 1\nattribute: dop=0\n\
+             outputid: 1\noutputname: VU meter\nplugin: fifo\noutputenabled: 1\naudio: 44100:16:2\nbitperfect: 0",
+        ));
+        assert_eq!(status.closed_output(), Some("DAC"));
+        assert_eq!(status.bit_perfect(), None);
+
+        // it is back
+        status.outputs[0].audio = "176400:32:2".to_owned();
+        status.outputs[0].bit_perfect = Some(true);
+        assert_eq!(status.closed_output(), None);
+        assert_eq!(status.bit_perfect(), Some(true));
+
+        // a DAC which resamples is shown, not the pipe before it
+        status.outputs.swap(0, 1);
+        status.outputs[1].bit_perfect = Some(false);
+        status.outputs[1].audio = "48000:16:2".to_owned();
+        assert_eq!(status.device_audio(), "48000:16:2");
+
+        // switched off on purpose, or only a pipe: nothing is missing
+        status.outputs[1].audio.clear();
+        status.outputs[1].enabled = false;
+        assert_eq!(status.closed_output(), None);
+        assert_eq!(status.device_audio(), "44100:16:2");
+        status.outputs.truncate(1);
+        assert_eq!(status.closed_output(), None);
+
+        // an MPD which does not tell what is open, and one which is paused
+        status.outputs = parse_outputs(&pairs("outputid: 0\noutputname: DAC\nplugin: alsa\noutputenabled: 1"));
+        assert_eq!(status.closed_output(), None);
+        status.outputs = parse_outputs(&pairs(
+            "outputid: 0\noutputname: DAC\nplugin: alsa\noutputenabled: 1\n\
+             outputid: 1\noutputname: VU meter\nplugin: fifo\noutputenabled: 1\naudio: 44100:16:2\nbitperfect: 0",
+        ));
+        status.state = PlayState::Pause;
+        assert_eq!(status.closed_output(), None);
     }
 
     fn pairs(text: &str) -> Pairs {
