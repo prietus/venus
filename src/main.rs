@@ -2,12 +2,14 @@
 //! and everything the MPD with Tidal and Qobuz offers.
 
 mod app;
+mod charts;
 mod gfx;
 mod iterm;
 mod lyrics;
 mod meta;
 mod meter_art;
 mod meters;
+mod stats;
 mod model;
 mod mpd;
 mod streaming;

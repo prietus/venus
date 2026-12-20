@@ -20,8 +20,9 @@ use crate::gfx::{Paint, Pixmap, Point, arc};
 use crate::meters::{CROSSED_MARKS, VU_MARKS, VU_MINOR_MARKS, bands, lift};
 use crate::vu::{self, Kind, Meter};
 
-/// The id of the image in kitty: always the same one, so that each
-/// frame replaces the one before instead of piling up in the terminal.
+/// The id of the image of the meter in kitty: always the same one, so
+/// that each frame replaces the one before instead of piling up in the
+/// terminal.  The charts have the ones after it.
 const IMAGE_ID: u32 = 0x2a56_554d;
 
 /// The most pixels of an image for kitty: through shared memory,
@@ -50,6 +51,10 @@ const SCALE: Paint = Paint(170, 178, 194, 0.85);
 const FAINT: Paint = Paint(132, 140, 156, 0.9);
 
 pub struct MeterArt {
+    /// The id of the image in kitty.
+    id: u32,
+    /// What a picture which stands still shows, see [`MeterArt::still`].
+    key: Option<u64>,
     protocol: ProtocolType,
     /// The size of a cell in pixels.
     cell: (u16, u16),
@@ -76,6 +81,8 @@ impl MeterArt {
         let font = picker.font_size();
         let has = |cap: Capability| picker.capabilities().contains(&cap);
         MeterArt {
+            id: IMAGE_ID,
+            key: None,
             protocol: picker.protocol_type(),
             cell: (font.width.max(1), font.height.max(1)),
             tmux: picker.tmux_detected(),
@@ -90,6 +97,55 @@ impl MeterArt {
             last: Vec::new(),
             shown: None,
         }
+    }
+
+    /// Another image on the same terminal, e.g. a chart: the `n`th.
+    pub fn another(&self, n: u32) -> MeterArt {
+        MeterArt {
+            id: IMAGE_ID + 1 + n,
+            key: None,
+            protocol: self.protocol,
+            cell: self.cell,
+            tmux: self.tmux,
+            compress: self.compress,
+            shared_memory: self.shared_memory,
+            on: self.on,
+            broken: false,
+            ground: self.ground,
+            sent: None,
+            waiting: false,
+            place: Rect::default(),
+            last: Vec::new(),
+            shown: None,
+        }
+    }
+
+    /// Is the background of the terminal light?
+    pub fn light(&self) -> bool {
+        let [r, g, b] = self.ground;
+        0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 140.0
+    }
+
+    /// A picture which stands still: `paint` draws it on a canvas
+    /// (it gets the size of a cell there) when `key`, which tells
+    /// what it shows, or its place is another than before.  `false`
+    /// if this terminal shows no images.
+    pub fn still(&mut self, f: &mut Frame, rect: Rect, key: u64, paint: impl FnOnce(&mut Pixmap, f32, f32)) -> bool {
+        if !self.active() || rect.width == 0 || rect.height == 0 {
+            return false;
+        }
+        if self.key == Some(key) && self.place == rect {
+            if let Some(protocol) = &self.shown {
+                f.render_widget(Image::new(protocol), rect);
+                return true;
+            }
+        }
+        let (mut p, cw, ch) = self.canvas(rect.width, rect.height);
+        paint(&mut p, cw, ch);
+        self.key = Some(key);
+        // at once, however little time has passed since the last one
+        self.shown = None;
+        self.show(f, rect, p)
     }
 
     /// Can this terminal show images?
@@ -147,7 +203,7 @@ impl MeterArt {
             let size = Size::new(rect.width, rect.height);
             let made = match self.protocol {
                 ProtocolType::Kitty => {
-                    Kitty::new(pixmap.into_image(), size, IMAGE_ID, self.tmux, self.compress, self.shared_memory).map(Protocol::Kitty)
+                    Kitty::new(pixmap.into_image(), size, self.id, self.tmux, self.compress, self.shared_memory).map(Protocol::Kitty)
                 }
                 ProtocolType::Iterm2 => crate::iterm::protocol(&pixmap.into_image(), size, self.tmux).ok_or(Errors::NoCap),
                 ProtocolType::Sixel => {

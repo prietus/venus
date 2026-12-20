@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::lyrics::Lyrics;
 use crate::meta::{AlbumInfo, ArtistInfo};
+use crate::stats::{Library, Play, parse_history};
 use crate::streaming::{Kind, verb};
 use crate::model::{
     ALBUM_ID, ARTIST_ID, AlbumRef, Caps, Edition, Entry, Node, PlayState, Query, Server, Service, Song, Source, Status, lsinfo,
@@ -44,6 +45,8 @@ pub struct Linked {
     /// Does it have the commands `tidalinfo` and `qobuzinfo`?
     pub tidal_info: bool,
     pub qobuz_info: bool,
+    /// Does it write down what it plays (the command `history`)?
+    pub history: bool,
     /// The streaming services it is configured to play.
     pub services: Vec<Service>,
 }
@@ -72,7 +75,16 @@ pub enum Job {
     /// [`Kind::command`]; `key` and `song` come back with the answer.
     Info { service: Service, kind: Kind, id: String, key: String, song: Box<Song> },
     Server,
+    /// The songs which were played, from this place in the history
+    /// on, at most [`HISTORY_PAGE`] of them.
+    History { from: usize },
+    /// What is in the library, for the Stats tab.
+    Library,
 }
+
+/// MPD closes a connection which is sent more than fits into its
+/// buffer (8 MiB unless configured), so the history is read in pieces.
+pub const HISTORY_PAGE: usize = 2000;
 
 /// Something to do; these are executed in order.
 pub enum Ctl {
@@ -94,6 +106,9 @@ pub enum Event {
     /// The answer to [`Job::Info`], as MPD sends it.
     ServiceInfo { worker: usize, service: Service, kind: Kind, key: String, song: Box<Song>, result: Result<Vec<(String, String)>, String> },
     Server { worker: usize, server: Option<Server> },
+    /// The answer to [`Job::History`].
+    History { worker: usize, from: usize, result: Result<Vec<Play>, String> },
+    Library { worker: usize, result: Result<Library, String> },
     Status(Status, Option<Song>),
     Done(String),
     Failed(String),
@@ -468,12 +483,25 @@ pub async fn browse(id: usize, target: Target, mut jobs: UnboundedReceiver<Job>,
                 Event::ServiceInfo { worker: id, service, kind, key, song, result }
             }
             Job::Server => Event::Server { worker: id, server: with!(link, |c| server(c).await).ok() },
+            Job::History { from } => {
+                let command = format!("history {from}:{}", from + HISTORY_PAGE);
+                let result = with!(link, |c| c.run(&command).await).map(|r| parse_history(&r.pairs)).map_err(|e| e.to_string());
+                Event::History { worker: id, from, result }
+            }
+            Job::Library => Event::Library { worker: id, result: with!(link, |c| library(c).await).map_err(|e| e.to_string()) },
         };
 
         if events.send(event).is_err() {
             return;
         }
     }
+}
+
+async fn library(conn: &mut Conn) -> Result<Library, Error> {
+    let stats = conn.run("stats").await?.pairs;
+    let by_genre = conn.run("count group genre").await?.pairs;
+    let by_date = conn.run("count group date").await?.pairs;
+    Ok(Library::parse(&stats, &by_genre, &by_date))
 }
 
 async fn status(conn: &mut Conn) -> Result<(Status, Option<Song>), Error> {
@@ -561,7 +589,8 @@ pub async fn idle(target: Target, events: UnboundedSender<Event>) {
                 };
                 let has = |service| commands.iter().any(|(k, v)| k == "command" && v == verb(service));
                 let (tidal_info, qobuz_info) = (has(Service::Tidal), has(Service::Qobuz));
-                if events.send(Event::Link(Ok(Linked { ids, qobuz_ids, tidal_info, qobuz_info, services }))).is_err() {
+                let history = commands.iter().any(|(k, v)| k == "command" && v == "history");
+                if events.send(Event::Link(Ok(Linked { ids, qobuz_ids, tidal_info, qobuz_info, history, services }))).is_err() {
                     return;
                 }
                 loop {

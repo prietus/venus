@@ -123,6 +123,34 @@ impl Pixmap {
         });
     }
 
+    /// A column which stands on `y + h`: round at its top only.
+    pub fn column(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, paint: Paint) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = radius.min(w / 2.0).min(h).max(0.0);
+        // a box with round corners which reaches below the foot, cut there
+        let (cx, cy, hw, hh) = (x + w / 2.0, y + h / 2.0 + r, w / 2.0 - r, h / 2.0);
+        let foot = y + h;
+        self.shape((x, y, x + w, foot), paint, |px, py| {
+            let (dx, dy) = ((px - cx).abs() - hw, (py - cy).abs() - hh);
+            (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r).max(py - foot)
+        });
+    }
+
+    /// A bar which lies with its foot at `x`: round at its right end only.
+    pub fn bar(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, paint: Paint) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = radius.min(h / 2.0).min(w).max(0.0);
+        let (cx, cy, hw, hh) = (x + w / 2.0 - r, y + h / 2.0, w / 2.0, h / 2.0 - r);
+        self.shape((x, y, x + w, y + h), paint, |px, py| {
+            let (dx, dy) = ((px - cx).abs() - hw, (py - cy).abs() - hh);
+            (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r).max(x - px)
+        });
+    }
+
     pub fn disc(&mut self, center: Point, radius: f32, paint: Paint) {
         let (cx, cy) = center;
         self.shape((cx - radius, cy - radius, cx + radius, cy + radius), paint, |px, py| (px - cx).hypot(py - cy) - radius);

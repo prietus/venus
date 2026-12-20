@@ -21,6 +21,7 @@ well.
 | `9` | Lyrics | lyrics which follow the song, from Tidal or lrclib.net |
 | `0` | Info | all tags of a song, its album (credits, label) and its artist (biography) |
 | | Server | outputs, replay gain, crossfade, statistics |
+| `T` | Stats | what was played and how much of what, as numbers and charts; what is in the library |
 
 The tabs Tidal and Qobuz are there only if MPD is configured for that
 service: venus asks MPD which streams it plays (`urlhandlers`), and
@@ -46,6 +47,16 @@ with none `5` is Playlists; with both, Server is reached with `Tab`.
   booklet too; where they have no biography, MusicBrainz and Wikipedia
   are asked as well.  These are asked only while the tab is open, like
   the lyrics.
+- **Stats** (`T`): how long and how much was listened to, by day,
+  week, month or year and by the hours of the week; the artists,
+  albums, songs and genres with the most time; the decades the music
+  is from, where it came from (Tidal, Qobuz, local files, radio) and
+  in which quality it was decoded.  `[` and `]` choose the time it is
+  about (7 days to all time), `←` `→` the page, `j` `k` scroll the
+  rankings.  MPD must write down what it plays (see below); the page
+  Library, with the genres and decades of the music MPD has, needs
+  nothing.  The charts are drawn with pixels where the terminal shows
+  images, like the meters, and with characters where it does not.
 - `t` narrows any list while you type.
 - `A` shows the whole album of a song, `e` everything of its artist,
   `r` a radio of songs like it (Tidal).
@@ -157,6 +168,12 @@ do not come through it, so they are missing or approximate here:
   only.
 - Tidal's reviews and biographies are in English, Qobuz's in the
   language of the account.
+- What was played: MPD forgets it.  The MPD with Tidal and Qobuz writes
+  it down with `history_file "~/.local/state/mpd/history"` in mpd.conf
+  (the command `history`), from the day that line is there; without
+  it, Stats shows the library only.  A song counts as played when half
+  of it was heard, or four minutes; the time counts in any case.
+  Tidal tells no genres, so its songs are missing in the genres.
 - The favorites in Qobuz are shown, but can not be changed.
 
 ## License

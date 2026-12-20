@@ -120,6 +120,8 @@ pub struct Caps {
     pub tidal_info: bool,
     /// The same for Qobuz (`qobuzinfo`), but lyrics.
     pub qobuz_info: bool,
+    /// Does it write down what it plays (the command `history`)?
+    pub history: bool,
 }
 
 /// The comments by which the Qobuz plugin marks its songs.

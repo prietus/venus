@@ -26,20 +26,20 @@ pub(crate) fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-fn accent() -> Style {
+pub(crate) fn accent() -> Style {
     Style::new().fg(ACCENT)
 }
 
-fn red() -> Style {
+pub(crate) fn red() -> Style {
     Style::new().fg(Color::Red)
 }
 
-fn width(s: &str) -> u16 {
+pub(crate) fn width(s: &str) -> u16 {
     s.width() as u16
 }
 
 /// Shortens a text to this number of cells.
-fn fit(s: &str, max: u16) -> String {
+pub(crate) fn fit(s: &str, max: u16) -> String {
     if width(s) <= max {
         return s.to_owned();
     }
@@ -58,7 +58,7 @@ fn fit(s: &str, max: u16) -> String {
     out
 }
 
-fn spinner(app: &App) -> &'static str {
+pub(crate) fn spinner(app: &App) -> &'static str {
     const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
     FRAMES[(app.ticks / 4) as usize % FRAMES.len()]
 }
@@ -92,6 +92,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Tab::Info => info(f, body, app),
         Tab::Server => server(f, body, app),
+        Tab::Stats => crate::charts::draw(f, body, app),
         _ => browse(f, body, app),
     }
     if !own_player {
@@ -1307,6 +1308,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
                     Tab::Lyrics => &[("L", "back"), ("space", "pause"), ("n b", "next, previous"), ("v", "meter"), ("i", "info"), ("?", "help")],
                     Tab::Info => &[("j k", "scroll"), ("A", "album"), ("e", "artist"), ("r", "radio"), ("esc", "what is playing"), ("?", "help")],
                     Tab::Server => &[("j k", "move"), ("↵ ← →", "change"), ("u", "update"), ("?", "help")],
+                    Tab::Stats => &[("← →", "page"), ("[ ]", "the time it is about"), ("j k", "scroll"), ("T", "back"), ("?", "help")],
                     Tab::Search => &[("/", "search"), ("ctrl-f", "by fields"), ("m", "where"), ("↵", "open / play"), ("a", "add"), ("o", "play all"), ("e", "artist"), ("?", "help")],
                     Tab::Playlists => &[("↵", "open / play"), ("a", "add"), ("o", "play all"), ("N", "rename"), ("d", "delete"), ("t", "filter"), ("?", "help")],
                     _ => &[("↵", "open / play"), ("a", "add"), ("w", "play next"), ("o", "play all"), ("t", "filter"), ("i", "info"), ("/", "search"), ("?", "help")],
@@ -1346,6 +1348,7 @@ fn help(f: &mut Frame, app: &App) {
         ("ctrl-f", "search by artist, album, title, year…"),
         ("L", "lyrics of what is playing, and back"),
         ("i", "about this song, its album and artist"),
+        ("T", "what was played, and how much of what"),
         ("", ""),
         ("space", "pause"),
         ("n  b", "next, previous"),

@@ -45,11 +45,13 @@ pub enum Tab {
     Lyrics,
     Info,
     Server,
+    /// What was played and what is in the library.
+    Stats,
 }
 
 impl Tab {
     /// All there are; [`App::tabs`] tells the ones of this MPD.
-    pub const ALL: [Tab; 11] = [
+    pub const ALL: [Tab; 12] = [
         Tab::Queue,
         Tab::Library,
         Tab::Albums,
@@ -61,6 +63,7 @@ impl Tab {
         Tab::Lyrics,
         Tab::Info,
         Tab::Server,
+        Tab::Stats,
     ];
 
     /// The keys which open the tabs that are shown, in their order.
@@ -73,7 +76,7 @@ impl Tab {
     }
 
     pub fn title(self) -> &'static str {
-        ["Queue", "Library", "Albums", "Artists", "Tidal", "Qobuz", "Playlists", "Search", "Lyrics", "Info", "Server"][self.index()]
+        ["Queue", "Library", "Albums", "Artists", "Tidal", "Qobuz", "Playlists", "Search", "Lyrics", "Info", "Server", "Stats"][self.index()]
     }
 
     /// The service whose library it shows.
@@ -288,6 +291,10 @@ pub struct App {
     pub server_sel: usize,
     server_wanted: bool,
 
+    /// The Stats tab, and the images of its charts.
+    pub stats: crate::stats::View,
+    pub charts: Vec<MeterArt>,
+
     pub meter: Option<Meter>,
     /// The meter as an image, where the terminal shows images.
     pub art: MeterArt,
@@ -307,7 +314,7 @@ pub struct App {
     follow_playing: bool,
     /// Where the libraries of the streaming services are, and
     /// whether MPD knows the ids of Tidal's albums and artists.
-    caps: Caps,
+    pub caps: Caps,
     /// The streaming services which MPD is configured to play.
     configured: Vec<Service>,
     probes: Vec<Node>,
@@ -388,6 +395,8 @@ impl App {
             server: None,
             server_sel: 0,
             server_wanted: true,
+            stats: crate::stats::View::default(),
+            charts: Vec::new(),
             art: MeterArt::new(&picker, true),
             meter,
             show_vu: true,
@@ -474,7 +483,7 @@ impl App {
     /// The song which the keys for songs apply to.
     fn selected_song(&self) -> Option<Song> {
         match self.tab {
-            Tab::Lyrics | Tab::Server => self.current.clone(),
+            Tab::Lyrics | Tab::Server | Tab::Stats => self.current.clone(),
             Tab::Info => self.subject().map(|s| s.song),
             _ => self.selected()?.song().cloned(),
         }
@@ -592,6 +601,10 @@ impl App {
 
     /// The key which opens this tab, if there is one.
     pub fn tab_key(&self, tab: Tab) -> Option<char> {
+        if tab == Tab::Stats {
+            // its own key, like Lyrics and Info have: the digits are used up
+            return Some('T');
+        }
         self.tabs().iter().position(|t| *t == tab).and_then(|i| Tab::KEYS.get(i)).copied()
     }
 
@@ -817,6 +830,18 @@ impl App {
         if self.server_wanted && self.tab == Tab::Server {
             self.server_wanted = false;
             return Some(Job::Server);
+        }
+
+        if self.tab == Tab::Stats {
+            if self.caps.history && self.stats.wanted && !self.stats.loading {
+                self.stats.wanted = false;
+                self.stats.loading = true;
+                return Some(Job::History { from: self.stats.plays.len() });
+            }
+            if self.stats.library_wanted {
+                self.stats.library_wanted = false;
+                return Some(Job::Library);
+            }
         }
 
         // where are Tidal and Qobuz?
@@ -1158,6 +1183,34 @@ impl App {
                 }
             }
 
+            Event::History { worker, from, result } => {
+                self.workers[worker].busy = false;
+                self.stats.loading = false;
+                match result {
+                    // an answer to a question from before MPD was away is of no use
+                    Ok(_) if from != self.stats.plays.len() => self.stats.wanted = true,
+                    Ok(plays) => {
+                        self.stats.error = None;
+                        // a full piece: there may be more
+                        self.stats.complete = plays.len() < crate::worker::HISTORY_PAGE;
+                        self.stats.wanted = !self.stats.complete;
+                        self.stats.plays.extend(plays);
+                    }
+                    Err(message) => self.stats.error = Some(message),
+                }
+            }
+
+            Event::Library { worker, result } => {
+                self.workers[worker].busy = false;
+                match result {
+                    Ok(library) => {
+                        self.stats.library = Some(library);
+                        self.stats.library_error = None;
+                    }
+                    Err(message) => self.stats.library_error = Some(message),
+                }
+            }
+
             Event::Status(status, song) => {
                 self.status = Some(status);
                 self.current = song;
@@ -1180,6 +1233,7 @@ impl App {
                         "database" => {
                             self.invalidate(|n| !matches!(n, Node::Queue | Node::Searches | Node::Playlists | Node::Playlist(_)));
                             self.server_wanted = true;
+                            self.stats.library_wanted = true;
                             // the favorite albums and artists of Tidal are part of it
                             self.favorites_wanted = true;
                         }
@@ -1189,7 +1243,11 @@ impl App {
                         }
                         "playlist" => self.ctl(Ctl::Queue),
                         "output" | "options" => self.server_wanted = true,
-                        "player" => self.resync = Some(Instant::now() + Duration::from_millis(1200)),
+                        "player" => {
+                            self.resync = Some(Instant::now() + Duration::from_millis(1200));
+                            // a song may have ended: it is in the history now
+                            self.stats.wanted = true;
+                        }
                         _ => {}
                     }
                 }
@@ -1202,6 +1260,8 @@ impl App {
                 self.caps.qobuz_ids = linked.qobuz_ids;
                 self.caps.tidal_info = linked.tidal_info;
                 self.caps.qobuz_info = linked.qobuz_info;
+                self.caps.history = linked.history;
+                self.stats.reset();
                 if self.configured != linked.services {
                     // another MPD than before, or another configuration:
                     // its libraries are looked for again
@@ -1555,6 +1615,7 @@ impl App {
             }
             KeyCode::Char('/') => self.mode = Mode::Input { kind: Input::Search, text: String::new() },
             KeyCode::Char('L') => self.toggle_tab(Tab::Lyrics),
+            KeyCode::Char('T') => self.toggle_tab(Tab::Stats),
             KeyCode::Char('i') => {
                 let chosen = self.selected().and_then(|e| e.song().cloned()).filter(|_| self.tab != Tab::Info);
                 match chosen {
@@ -1615,6 +1676,7 @@ impl App {
             _ => match self.tab {
                 Tab::Info => self.on_info_key(key),
                 Tab::Server => self.on_server_key(key),
+                Tab::Stats => self.on_stats_key(key),
                 Tab::Lyrics => {}
                 _ => self.on_list_key(key),
             },
@@ -1633,6 +1695,21 @@ impl App {
                 self.pinned = None;
                 self.info_scroll = 0;
             }
+            _ => {}
+        }
+    }
+
+    fn on_stats_key(&mut self, key: KeyEvent) {
+        let stats = &mut self.stats;
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => (stats.page, stats.scroll) = (stats.page.step(true), 0),
+            KeyCode::Right | KeyCode::Char('l') => (stats.page, stats.scroll) = (stats.page.step(false), 0),
+            KeyCode::Char('[') => (stats.period, stats.scroll) = (stats.period.step(true), 0),
+            KeyCode::Char(']') => (stats.period, stats.scroll) = (stats.period.step(false), 0),
+            // the rankings end where they end: see `charts::ranking`
+            KeyCode::Down | KeyCode::Char('j') => stats.scroll = (stats.scroll + 1).min(60),
+            KeyCode::Up | KeyCode::Char('k') => stats.scroll = stats.scroll.saturating_sub(1),
+            KeyCode::Home | KeyCode::Char('g') => stats.scroll = 0,
             _ => {}
         }
     }
@@ -1728,10 +1805,14 @@ impl App {
                 self.select_playing();
             }
         } else {
-            if !matches!(self.tab, Tab::Lyrics | Tab::Info) {
+            if !matches!(self.tab, Tab::Lyrics | Tab::Info | Tab::Stats) {
                 self.last_tab = self.tab;
             }
             self.tab = tab;
+            if tab == Tab::Stats {
+                // what has been played since it was last looked at
+                self.stats.wanted = true;
+            }
             if tab == Tab::Queue && self.follow_playing {
                 self.select_playing();
             }
@@ -2087,7 +2168,7 @@ impl App {
 
     /// Shows everything of the artist of the selected song (or album).
     fn artist(&mut self) {
-        let (name, id) = match self.selected().filter(|_| !matches!(self.tab, Tab::Lyrics | Tab::Info | Tab::Server)) {
+        let (name, id) = match self.selected().filter(|_| !matches!(self.tab, Tab::Lyrics | Tab::Info | Tab::Server | Tab::Stats)) {
             // which one in Tidal has this name is found out later
             Some(Entry::Node { node: Node::Album { artist, .. }, .. }) => (artist, String::new()),
             _ => match self.song_or_playing() {
