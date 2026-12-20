@@ -10,6 +10,7 @@ mod meter_art;
 mod meters;
 mod model;
 mod mpd;
+mod qobuz;
 mod ui;
 mod vu;
 mod worker;

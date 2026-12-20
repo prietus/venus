@@ -1051,15 +1051,33 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(key) = subject.album_key() {
         lines.push(heading(&format!("Album · {}", song.album)));
         match app.album_info(&key) {
-            Found::Loading => lines.push(waiting("MusicBrainz")),
+            Found::Loading => lines.push(waiting(app.asking(&format!("album\t{key}")))),
             Found::Missing => lines.push(Line::styled("MusicBrainz does not know this album", dim())),
             Found::Failed(message) => lines.extend(failed(message)),
             Found::Ready(found) => {
                 facts(&mut lines, &found.facts);
-                if !found.credits.is_empty() {
+                if !found.review.is_empty() {
                     lines.push(Line::raw(""));
-                    lines.push(heading("Credits"));
-                    facts(&mut lines, &found.credits);
+                    for paragraph in &found.review {
+                        lines.push(Line::raw(paragraph.clone()));
+                        lines.push(Line::raw(""));
+                    }
+                    lines.push(Line::styled(found.source.clone(), dim()));
+                }
+
+                // of this track where Qobuz tells, else of the album
+                let track = subject.credits_key().and_then(|k| match app.track_credits(&k) {
+                    Found::Ready(credits) => Some(credits),
+                    _ => None,
+                });
+                let (title, credits) = match &track {
+                    Some(credits) => (format!("Credits · {}", song.title()), credits.as_slice()),
+                    None => ("Credits".to_owned(), found.credits.as_slice()),
+                };
+                if !credits.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(heading(&title));
+                    facts(&mut lines, credits);
                 }
             }
         }
@@ -1069,18 +1087,25 @@ fn info(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(key) = subject.artist_key() {
         lines.push(heading(&format!("Artist · {key}")));
         match app.artist_info(&key) {
-            Found::Loading => lines.push(waiting("MusicBrainz and Wikipedia")),
+            Found::Loading => lines.push(waiting(app.asking(&format!("artist\t{key}")))),
             Found::Missing => lines.push(Line::styled("MusicBrainz does not know this artist", dim())),
             Found::Failed(message) => lines.extend(failed(message)),
             Found::Ready(found) => {
                 facts(&mut lines, &found.facts);
                 if !found.bio.is_empty() {
-                    lines.push(Line::raw(""));
+                    if !found.facts.is_empty() {
+                        lines.push(Line::raw(""));
+                    }
                     for paragraph in found.bio.lines().filter(|p| !p.trim().is_empty()) {
                         lines.push(Line::raw(paragraph.trim().to_owned()));
                         lines.push(Line::raw(""));
                     }
                     lines.push(Line::styled(found.bio_source.clone(), dim()));
+                }
+                if !found.similar.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(heading("Similar artists"));
+                    lines.push(Line::raw(found.similar.join(" · ")));
                 }
             }
         }

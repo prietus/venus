@@ -110,6 +110,9 @@ pub struct Caps {
     pub ids: bool,
     /// Does it know the ids of Qobuz's?
     pub qobuz_ids: bool,
+    /// Does it tell what Qobuz knows about an album, an artist and a
+    /// track (the command `qobuzinfo`)?
+    pub qobuz_info: bool,
 }
 
 /// The comments by which the Qobuz plugin marks its songs.

@@ -21,6 +21,10 @@ pub struct AlbumInfo {
     pub facts: Vec<(String, String)>,
     /// Role and name, e.g. producer.
     pub credits: Vec<(String, String)>,
+    /// The paragraphs of what a critic has written about it.
+    pub review: Vec<String>,
+    /// Who tells all this, e.g. `Qobuz`.
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -29,6 +33,8 @@ pub struct ArtistInfo {
     pub bio: String,
     /// Where the biography comes from, e.g. `es.wikipedia.org`.
     pub bio_source: String,
+    /// The names of artists who sound alike.
+    pub similar: Vec<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -185,7 +191,7 @@ pub fn album(artist: &str, album: &str, mbid: Option<&str>) -> Result<Option<Alb
         return Ok(None);
     };
 
-    let mut info = AlbumInfo::default();
+    let mut info = AlbumInfo { source: "MusicBrainz".to_owned(), ..AlbumInfo::default() };
     let mut fact = |name: &str, value: String| {
         if !value.trim().is_empty() {
             info.facts.push((name.to_owned(), value));

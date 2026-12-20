@@ -39,8 +39,12 @@ with none `5` is Playlists; with both, Server is reached with `Tab`.
 - **Info** (`i` on any song): every tag MPD has, the format of the file
   and what the DAC gets; from [MusicBrainz](https://musicbrainz.org)
   the release, label, genres and credits; from Wikipedia the biography
-  of the artist, in your language (`VENUS_LANG=es`).  These are asked
-  only while the tab is open, like the lyrics.
+  of the artist, in your language (`VENUS_LANG=es`).  What is from
+  Qobuz is asked there instead (through MPD, which has the account):
+  the review of the album, its awards and booklet, who plays what in
+  the track, the biography and similar artists; where Qobuz has no
+  biography, MusicBrainz and Wikipedia are asked as well.  These are
+  asked only while the tab is open, like the lyrics.
 - `t` narrows any list while you type.
 - `A` shows the whole album of a song, `e` everything of its artist,
   `r` a radio of songs like it (Tidal).
@@ -146,6 +150,8 @@ do not come through it, so they are missing or approximate here:
   singles from Qobuz.  Such an MPD also asks Qobuz when only the local
   music is wanted (and then leaves out what Qobuz answers), so opening
   a local album can take a few seconds the first time.
+- Without the command `qobuzinfo`, Info asks MusicBrainz and Wikipedia
+  about the music of Qobuz as well, by the names of album and artist.
 - The favorites in Qobuz are shown, but can not be changed.
 - Tidal's reviews, biographies, credits and lyrics; Info uses
   MusicBrainz and Wikipedia instead, Lyrics uses lrclib.net.

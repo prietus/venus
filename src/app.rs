@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::lyrics::Lyrics;
 use crate::meter_art::MeterArt;
 use crate::meta::{AlbumInfo, ArtistInfo};
+use crate::qobuz::Kind;
 use crate::model::{Caps, Edition, Entry, Node, PlayState, Query, Scope, Server, Service, Song, Status};
 use crate::mpd::quote;
 use crate::vu::Meter;
@@ -177,8 +178,15 @@ pub struct Subject {
 }
 
 impl Subject {
+    /// Each edition of an album in Qobuz is an album of its own.
     pub fn album_key(&self) -> Option<String> {
-        (!self.song.album.is_empty()).then(|| format!("{}\u{1f}{}", self.song.main_artist(), self.song.album))
+        (!self.song.album.is_empty())
+            .then(|| format!("{}\u{1f}{}\u{1f}{}", self.song.main_artist(), self.song.album, self.song.qobuz_album_id))
+    }
+
+    /// Qobuz knows who did what in each of its tracks.
+    pub fn credits_key(&self) -> Option<String> {
+        self.song.uri.starts_with(Service::Qobuz.scheme()).then(|| self.song.uri.clone())
     }
 
     pub fn artist_key(&self) -> Option<String> {
@@ -262,6 +270,13 @@ pub struct App {
     lyrics: Lookups<Lyrics>,
     album_info: Lookups<AlbumInfo>,
     artist_info: Lookups<ArtistInfo>,
+    /// Who did what in a track of Qobuz, by the URI of the song.
+    track_info: Lookups<Vec<(String, String)>>,
+    /// What to ask Qobuz for the Info tab: the kind, the id, and the
+    /// key and the song of the lookup.
+    qobuz_wanted: VecDeque<(Kind, String, String, Song)>,
+    /// Whom the lookups of the Info tab are asking, by their slot.
+    info_asking: HashMap<String, &'static str>,
     /// For what could not be looked up: how often in a row, and when
     /// to ask again.
     info_retry: HashMap<String, (u32, Instant)>,
@@ -363,6 +378,9 @@ impl App {
             lyrics: HashMap::new(),
             album_info: HashMap::new(),
             artist_info: HashMap::new(),
+            track_info: HashMap::new(),
+            qobuz_wanted: VecDeque::new(),
+            info_asking: HashMap::new(),
             info_retry: HashMap::new(),
             pinned: None,
             info_scroll: 0,
@@ -651,6 +669,16 @@ impl App {
         found(&self.album_info, key)
     }
 
+    pub fn track_credits(&self, key: &str) -> Found<Vec<(String, String)>> {
+        found(&self.track_info, key)
+    }
+
+    /// Whom the lookup for this album (`album\tKEY`) or artist
+    /// (`artist\tKEY`) is asking.
+    pub fn asking(&self, slot: &str) -> &'static str {
+        self.info_asking.get(slot).copied().unwrap_or("MusicBrainz")
+    }
+
     pub fn artist_info(&self, key: &str) -> Found<ArtistInfo> {
         found(&self.artist_info, key)
     }
@@ -748,6 +776,9 @@ impl App {
         // the user is waiting for this
         if let Some((uri, label, page)) = self.resolve_wanted.pop_front() {
             return Some(Job::Resolve { uri, label, page });
+        }
+        if let Some((kind, id, key, song)) = self.qobuz_wanted.pop_front() {
+            return Some(Job::Qobuz { kind, id, key, song: Box::new(song) });
         }
 
         if let Some(node) = self.path().iter().rev().find(|n| self.needs(n)).cloned() {
@@ -895,24 +926,67 @@ impl App {
             self.dirty = true;
         }
 
+        // Qobuz knows its own music by its ids; the rest is looked
+        // up by name
+        let qobuz = self.caps.qobuz_info;
+
         if let Some(key) = subject.album_key().filter(|k| !self.album_info.contains_key(k)) {
             self.album_info.insert(key.clone(), None);
-            let (events, song) = (self.events.clone(), song.clone());
-            tokio::task::spawn_blocking(move || {
-                let result = crate::meta::album(song.main_artist(), &song.album, song.tag("MUSICBRAINZ_ALBUMID"));
-                let _ = events.send(Event::AlbumInfo(key, result));
-            });
+            if qobuz && !song.qobuz_album_id.is_empty() {
+                self.info_asking.insert(format!("album\t{key}"), "Qobuz");
+                self.qobuz_wanted.push_back((Kind::Album, song.qobuz_album_id.clone(), key, song.clone()));
+            } else {
+                self.ask_world_album(key, song.clone());
+            }
         }
 
         if let Some(key) = subject.artist_key().filter(|k| !self.artist_info.contains_key(k)) {
             self.artist_info.insert(key.clone(), None);
-            let (events, lang) = (self.events.clone(), self.lang.clone());
-            tokio::task::spawn_blocking(move || {
-                let mbid = song.tag("MUSICBRAINZ_ALBUMARTISTID").or_else(|| song.tag("MUSICBRAINZ_ARTISTID"));
-                let result = crate::meta::artist(song.main_artist(), mbid, &lang);
-                let _ = events.send(Event::ArtistInfo(key, result));
-            });
+            if qobuz && !song.qobuz_artist_id.is_empty() {
+                self.info_asking.insert(format!("artist\t{key}"), "Qobuz");
+                self.qobuz_wanted.push_back((Kind::Artist, song.qobuz_artist_id.clone(), key, song.clone()));
+            } else {
+                self.ask_world_artist(key, song.clone(), None);
+            }
         }
+
+        if let Some(key) = subject.credits_key().filter(|k| qobuz && !self.track_info.contains_key(k)) {
+            if self.track_info.len() > 200 {
+                self.track_info.clear();
+            }
+            self.track_info.insert(key.clone(), None);
+            self.qobuz_wanted.push_back((Kind::Track, key.clone(), key, song));
+        }
+    }
+
+    /// Asks MusicBrainz about an album.
+    fn ask_world_album(&mut self, key: String, song: Song) {
+        self.info_asking.insert(format!("album\t{key}"), "MusicBrainz");
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::meta::album(song.main_artist(), &song.album, song.tag("MUSICBRAINZ_ALBUMID"));
+            let _ = events.send(Event::AlbumInfo(key, result));
+        });
+    }
+
+    /// Asks MusicBrainz and Wikipedia about an artist.  `known`: what
+    /// Qobuz says, if it has no biography.
+    fn ask_world_artist(&mut self, key: String, song: Song, known: Option<ArtistInfo>) {
+        self.info_asking.insert(format!("artist\t{key}"), "MusicBrainz and Wikipedia");
+        let (events, lang) = (self.events.clone(), self.lang.clone());
+        tokio::task::spawn_blocking(move || {
+            let mbid = song.tag("MUSICBRAINZ_ALBUMARTISTID").or_else(|| song.tag("MUSICBRAINZ_ARTISTID"));
+            let result = match (crate::meta::artist(song.main_artist(), mbid, &lang), known) {
+                (Ok(Some(mut found)), Some(known)) => {
+                    found.facts.extend(known.facts);
+                    found.similar = known.similar;
+                    Ok(Some(found))
+                }
+                (Ok(None) | Err(_), Some(known)) if !known.facts.is_empty() || !known.similar.is_empty() => Ok(Some(known)),
+                (result, _) => result,
+            };
+            let _ = events.send(Event::ArtistInfo(key, result));
+        });
     }
 
     fn wanted(&self, node: &Node) -> bool {
@@ -1110,6 +1184,7 @@ impl App {
                 self.online = true;
                 self.caps.ids = linked.ids;
                 self.caps.qobuz_ids = linked.qobuz_ids;
+                self.caps.qobuz_info = linked.qobuz_info;
                 if self.configured != linked.services {
                     // another MPD than before, or another configuration:
                     // its libraries are looked for again
@@ -1151,6 +1226,32 @@ impl App {
 
             Event::Lyrics(uri, result) => {
                 self.lyrics.insert(uri, Some(result.map(|found| found.map(Arc::new))));
+            }
+            Event::QobuzInfo { worker, kind, key, song, result } => {
+                self.workers[worker].busy = false;
+                match kind {
+                    Kind::Album => match result {
+                        Ok(pairs) => {
+                            self.info_done(format!("album\t{key}"), false);
+                            self.album_info.insert(key, Some(Ok(Some(Arc::new(crate::qobuz::album(&pairs))))));
+                        }
+                        // Qobuz can not be reached, or MPD has lost
+                        // it: somebody else may know the album
+                        Err(_) => self.ask_world_album(key, *song),
+                    },
+                    Kind::Artist => match result.ok().map(|pairs| crate::qobuz::artist(&pairs)) {
+                        Some(found) if !found.bio.is_empty() => {
+                            self.info_done(format!("artist\t{key}"), false);
+                            self.artist_info.insert(key, Some(Ok(Some(Arc::new(found)))));
+                        }
+                        // Qobuz has no biography of many artists
+                        found => self.ask_world_artist(key, *song, found),
+                    },
+                    Kind::Track => {
+                        let credits = result.ok().map(|pairs| crate::qobuz::credits(&pairs)).filter(|c| !c.is_empty());
+                        self.track_info.insert(key, Some(Ok(credits.map(Arc::new))));
+                    }
+                }
             }
             Event::AlbumInfo(key, result) => {
                 self.info_done(format!("album\t{key}"), result.is_err());
@@ -2243,6 +2344,8 @@ impl App {
         self.lyrics.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
         self.album_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
         self.artist_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
+        self.track_info.retain(|_, v| matches!(v, Some(Ok(Some(_)))));
+        self.qobuz_wanted.clear();
         self.info_retry.clear();
         self.server_wanted = true;
         self.favorites_wanted = true;

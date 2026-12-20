@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::lyrics::Lyrics;
 use crate::meta::{AlbumInfo, ArtistInfo};
+use crate::qobuz::Kind;
 use crate::model::{
     ALBUM_ID, ARTIST_ID, AlbumRef, Caps, Edition, Entry, Node, PlayState, Query, Server, Service, Song, Source, Status, lsinfo,
     QOBUZ_ALBUM_ID, QOBUZ_ARTIST_ID, parse_albums, parse_artists, parse_entries, parse_outputs, tidal_segment,
@@ -40,6 +41,8 @@ pub struct Linked {
     pub ids: bool,
     /// And those of Qobuz ([`Caps::qobuz_ids`])?
     pub qobuz_ids: bool,
+    /// Does it have the command `qobuzinfo`?
+    pub qobuz_info: bool,
     /// The streaming services it is configured to play.
     pub services: Vec<Service>,
 }
@@ -64,6 +67,9 @@ pub enum Job {
     /// What is this directory in Tidal?  `page`: it is the list on
     /// the screen, not a row of it.
     Resolve { uri: String, label: String, page: bool },
+    /// What does Qobuz know about this?  `id`: see [`Kind::command`];
+    /// `key` and `song` come back with the answer.
+    Qobuz { kind: Kind, id: String, key: String, song: Box<Song> },
     Server,
 }
 
@@ -84,6 +90,8 @@ pub enum Event {
     /// The answer to [`Job::Resolve`]: the kind (`album`, `artist`,
     /// `mix`, `playlist`) and the id.
     Resolved { worker: usize, uri: String, label: String, page: bool, result: Result<(String, String), String> },
+    /// The answer to [`Job::Qobuz`], as MPD sends it.
+    QobuzInfo { worker: usize, kind: Kind, key: String, song: Box<Song>, result: Result<Vec<(String, String)>, String> },
     Server { worker: usize, server: Option<Server> },
     Status(Status, Option<Song>),
     Done(String),
@@ -453,6 +461,11 @@ pub async fn browse(id: usize, target: Target, mut jobs: UnboundedReceiver<Job>,
                 let result = with!(link, |c| c.run(&command).await).map_err(|e| e.to_string()).and_then(resolved);
                 Event::Resolved { worker: id, uri, label, page, result }
             }
+            Job::Qobuz { kind, id: what, key, song } => {
+                let command = kind.command(&what);
+                let result = with!(link, |c| c.run(&command).await).map(|r| r.pairs).map_err(|e| e.to_string());
+                Event::QobuzInfo { worker: id, kind, key, song, result }
+            }
             Job::Server => Event::Server { worker: id, server: with!(link, |c| server(c).await).ok() },
         };
 
@@ -540,7 +553,12 @@ pub async fn idle(target: Target, events: UnboundedSender<Event>) {
                     }
                     Err(e) => break 'link e,
                 };
-                if events.send(Event::Link(Ok(Linked { ids, qobuz_ids, services }))).is_err() {
+                // MPD lists only the commands which can be used now
+                let qobuz_info = match soft(conn.run("commands").await) {
+                    Ok(commands) => commands.is_some_and(|r| r.pairs.iter().any(|(k, v)| k == "command" && v == "qobuzinfo")),
+                    Err(e) => break 'link e,
+                };
+                if events.send(Event::Link(Ok(Linked { ids, qobuz_ids, qobuz_info, services }))).is_err() {
                     return;
                 }
                 loop {
