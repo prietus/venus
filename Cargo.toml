@@ -2,7 +2,7 @@
 name = "venus"
 version = "0.1.0"
 edition = "2024"
-description = "A tabbed terminal client for MPD with cover art, metadata and Tidal"
+description = "A tabbed terminal client for MPD with cover art, metadata, Tidal and Qobuz"
 license = "MIT"
 repository = "https://github.com/prietus/venus"
 
