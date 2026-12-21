@@ -84,6 +84,11 @@ with none `5` is Playlists; with both, Server is reached with `Tab`.
 
 The program is `target/release/venus`.  It needs Rust 1.90 or newer.
 
+On Arch Linux, [contrib/arch/PKGBUILD](contrib/arch/PKGBUILD) makes the
+package `venus-git` from what is on GitHub:
+
+    cd contrib/arch && makepkg -si
+
     venus                      # MPD_HOST / MPD_PORT, or localhost:6600
     venus bee.local
     venus password@host:6601
