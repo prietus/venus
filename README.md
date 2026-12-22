@@ -164,8 +164,9 @@ removed when venus ends.
 
 ## What MPD does not tell (yet)
 
-The client only speaks the MPD protocol.  Some things which Tidal knows
-do not come through it, so they are missing or approximate here:
+The client only speaks the MPD protocol.  Some things which Tidal and
+Qobuz know do not come through it, so they are missing or approximate
+here:
 
 - An MPD which does not tell the Tidal ids of albums and artists (the
   tags `TIDAL_ALBUMID` and `TIDAL_ARTISTID`) knows albums by artist and
