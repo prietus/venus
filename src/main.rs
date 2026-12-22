@@ -15,6 +15,7 @@ mod mpd;
 mod mpris;
 mod open;
 mod streaming;
+mod theme;
 mod ui;
 mod vu;
 mod worker;
@@ -52,14 +53,18 @@ Options:
   -V, --version         show the version
       --meter NAME      the meter to start with: needles, crossed, history,
                         spectrum, mirror, curve, scope, vu, or off
+      --theme NAME      the colours: terminal (those of the terminal, the
+                        default); dark: gruvbox-dark, nord, tokyo-night,
+                        catppuccin-mocha; light: gruvbox-light,
+                        solarized-light, catppuccin-latte, rose-pine-dawn
       --dots            draw the meters with dots also where the terminal
                         shows images (kitty, sixel, iterm2)
       --no-mpris        do not be a media player of the desktop (Linux:
                         media keys, playerctl, the desktop's controls)
 
-The environment variables VENUS_PROTOCOL, VENUS_VU and VENUS_METER set the
-defaults of --protocol, --vu and --meter; VENUS_DOTS=1 is --dots and
-VENUS_MPRIS=0 is --no-mpris.
+The environment variables VENUS_PROTOCOL, VENUS_VU, VENUS_METER and
+VENUS_THEME set the defaults of --protocol, --vu, --meter and --theme;
+VENUS_DOTS=1 is --dots and VENUS_MPRIS=0 is --no-mpris.
 VENUS_LANG (e.g. es) is the language of the biographies; the default is
 the language of the system.
 
@@ -103,6 +108,13 @@ fn parse_meter(name: &str) -> Result<Option<vu::Kind>> {
     }
 }
 
+fn set_theme(name: &str) -> Result<()> {
+    if !theme::choose(name) {
+        bail!("unknown theme '{name}' ({})", theme::names());
+    }
+    Ok(())
+}
+
 fn parse_protocol(name: &str) -> Result<ProtocolType> {
     Ok(match name.to_lowercase().as_str() {
         "kitty" => ProtocolType::Kitty,
@@ -126,6 +138,10 @@ fn parse_args() -> Result<Option<Args>> {
     args.vu = std::env::var("VENUS_VU").ok().filter(|s| !s.is_empty());
     if let Some(name) = std::env::var("VENUS_METER").ok().filter(|s| !s.is_empty()) {
         args.meter = Some(parse_meter(&name)?);
+    }
+
+    if let Some(name) = std::env::var("VENUS_THEME").ok().filter(|s| !s.is_empty()) {
+        set_theme(&name)?;
     }
 
     let mut it = std::env::args().skip(1);
@@ -161,6 +177,13 @@ fn parse_args() -> Result<Option<Args>> {
                 args.meter = Some(parse_meter(&name)?);
             }
             _ if arg.starts_with("--meter=") => args.meter = Some(parse_meter(&arg["--meter=".len()..])?),
+            "--theme" => {
+                let Some(name) = it.next() else {
+                    bail!("{arg} needs the name of a theme");
+                };
+                set_theme(&name)?;
+            }
+            _ if arg.starts_with("--theme=") => set_theme(&arg["--theme=".len()..])?,
             _ if arg.starts_with("--protocol=") => {
                 args.protocol = Some(parse_protocol(&arg["--protocol=".len()..])?);
             }

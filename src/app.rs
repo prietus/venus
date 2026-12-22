@@ -1790,6 +1790,8 @@ impl App {
             KeyCode::Char('v') => self.next_meter(true),
             KeyCode::Char('V') => self.next_meter(false),
             KeyCode::Char('M') => self.toggle_meter_art(),
+            KeyCode::Char('P') => self.next_theme(true),
+            KeyCode::Char('O') => self.next_theme(false),
             KeyCode::Char('u') if !ctrl => self.update(),
             KeyCode::Char('R') => self.reload(),
 
@@ -2565,6 +2567,13 @@ impl App {
     }
 
     /// The meters with pixels, or with dots.
+    /// The next theme, or the one before.  It lasts until venus
+    /// ends: what it starts with is said outside.
+    fn next_theme(&mut self, forward: bool) {
+        let name = crate::theme::step(forward).name;
+        self.say(format!("Theme: {name}   (to start with it: VENUS_THEME={name})"), false);
+    }
+
     fn toggle_meter_art(&mut self) {
         if !self.art.available() {
             self.say("This terminal shows no images: the meters are drawn with dots", true);

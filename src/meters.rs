@@ -8,11 +8,12 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::meter_art::MeterArt;
-use crate::ui::{ACCENT, bold, dim};
+use crate::theme;
+use crate::ui::{bold, dim};
 use crate::vu::{self, Kind, Meter};
 
 pub fn draw(f: &mut Frame, area: Rect, meter: &Meter, art: &mut MeterArt) {
@@ -71,16 +72,16 @@ enum Ink {
 }
 
 fn red() -> Style {
-    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+    Style::new().fg(theme::red()).add_modifier(Modifier::BOLD)
 }
 
 impl Ink {
     fn style(self) -> Style {
         match self {
             Ink::None | Ink::Dim => dim(),
-            Ink::Soft => Style::new().fg(ACCENT).add_modifier(Modifier::DIM),
+            Ink::Soft => Style::new().fg(theme::accent()).add_modifier(Modifier::DIM),
             Ink::Red => red(),
-            Ink::Accent => Style::new().fg(ACCENT),
+            Ink::Accent => Style::new().fg(theme::accent()),
             Ink::Strong => bold(),
         }
     }
@@ -363,7 +364,7 @@ fn crossed(f: &mut Frame, area: Rect, meter: &Meter) {
     let lamp = |ch: usize| if meter.vu.peak[ch] >= -1.0 { red() } else { dim() };
     write(&mut rows, 0, h - 1, "L", bold());
     write(&mut rows, 2, h - 1, "●", lamp(0));
-    write(&mut rows, w - 1, h - 1, "R", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+    write(&mut rows, w - 1, h - 1, "R", Style::new().fg(theme::accent()).add_modifier(Modifier::BOLD));
     write(&mut rows, w.saturating_sub(3), h - 1, "●", lamp(1));
     show(f, area.x + (area.width - w as u16) / 2, area.bottom() - h as u16, rows);
 }
@@ -420,7 +421,7 @@ fn spectrum(f: &mut Frame, area: Rect, meter: &Meter, mirrored: bool) {
         return;
     }
 
-    let accent = Style::new().fg(ACCENT);
+    let accent = Style::new().fg(theme::accent());
     // what is filled from the top of a cell is what is left of one
     // filled from the bottom, with the colours swapped
     let hanging = accent.add_modifier(Modifier::REVERSED);
@@ -532,7 +533,7 @@ fn curve(f: &mut Frame, area: Rect, meter: &Meter) {
     let mut rows = canvas.rows();
     for (x, band) in nodes(bands.len()) {
         let row = (((1.0 - bands[band].1.clamp(0.0, 1.0)) * (dh - 1.0)) / 4.0) as usize;
-        rows[row.min(ph - 1)][((x * pw as f32) as usize).min(pw - 1)] = ('●', Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+        rows[row.min(ph - 1)][((x * pw as f32) as usize).min(pw - 1)] = ('●', Style::new().fg(theme::accent()).add_modifier(Modifier::BOLD));
     }
     show(f, area.x + left as u16, area.y, rows);
 
@@ -637,15 +638,15 @@ fn gauge(f: &mut Frame, area: Rect, name: &str, value: &str, ends: (&str, &str),
     let row = |up: i32| Rect::new(area.x, (middle as i32 + up) as u16, area.width, 1);
 
     f.render_widget(Line::styled(name.to_owned(), dim()).centered(), row(-2));
-    f.render_widget(Line::styled(value.to_owned(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)).centered(), row(-1));
+    f.render_widget(Line::styled(value.to_owned(), Style::new().fg(theme::accent()).add_modifier(Modifier::BOLD)).centered(), row(-1));
 
     let mark = (at.clamp(-1.0, 1.0) * run as f32).round() as i32;
     let line: Vec<Span> = (-run..=run)
         .map(|i| match i {
-            _ if playing && i == mark => Span::styled("●", Style::new().fg(ACCENT)),
+            _ if playing && i == mark => Span::styled("●", Style::new().fg(theme::accent())),
             0 => Span::styled("┼", dim()),
             // the half where the channels work against each other
-            _ if halves && i < 0 => Span::styled("─", Style::new().fg(Color::Red)),
+            _ if halves && i < 0 => Span::styled("─", Style::new().fg(theme::red())),
             _ => Span::styled("─", dim()),
         })
         .collect();
@@ -700,7 +701,7 @@ fn segments(f: &mut Frame, area: Rect, meter: &Meter) {
         let held = (peak > vu::MIN_DB).then(|| place(peak).saturating_sub(1));
         let mut line = vec![Span::styled(format!("{name} "), bold())];
         line.extend((0..count).map(|i| {
-            let colour = if i >= crit { Color::Red } else if i >= warn { Color::Yellow } else { Color::Green };
+            let colour = if i >= crit { theme::red() } else if i >= warn { theme::yellow() } else { theme::green() };
             Span::styled("▮", if i < lit || held == Some(i) { Style::new().fg(colour) } else { dim() })
         }));
         if level > vu::MIN_DB {

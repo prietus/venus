@@ -5,21 +5,18 @@ use std::sync::Arc;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Widget, Wrap};
 use ratatui_image::Image;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Confirm, Found, Input, Mode, ServerRow, Tab, View};
+use crate::theme;
 use crate::model::{Entry, Node, PlayState, Query, Scope, Service, Song, Source, Status, fmt_audio, fmt_long, fmt_time};
 
-pub(crate) const ACCENT: Color = Color::Cyan;
-const HIRES: Color = Color::Yellow;
-const HEART: Color = Color::LightRed;
-
 pub(crate) fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
+    Style::new().fg(theme::faint())
 }
 
 pub(crate) fn bold() -> Style {
@@ -27,11 +24,11 @@ pub(crate) fn bold() -> Style {
 }
 
 pub(crate) fn accent() -> Style {
-    Style::new().fg(ACCENT)
+    Style::new().fg(theme::accent())
 }
 
 pub(crate) fn red() -> Style {
-    Style::new().fg(Color::Red)
+    Style::new().fg(theme::red())
 }
 
 pub(crate) fn width(s: &str) -> u16 {
@@ -69,6 +66,10 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    // a theme has a background of its own, and its colour for text
+    if let Some(base) = theme::current().base() {
+        f.buffer_mut().set_style(area, base);
+    }
     let large = area.width >= 84 && area.height >= 17;
     // these two show what is playing themselves
     let own_player = large && matches!(app.tab, Tab::Queue | Tab::Lyrics);
@@ -116,7 +117,7 @@ fn tabs(f: &mut Frame, area: Rect, app: &App) {
         if app.status.as_ref().is_some_and(|s| s.updating) {
             spans.push(Span::styled("updating  ", dim()));
         }
-        spans.push(Span::styled("● ", Style::new().fg(Color::Green)));
+        spans.push(Span::styled("● ", Style::new().fg(theme::green())));
         spans.push(Span::raw(app.label.clone()));
         Line::from(spans)
     } else {
@@ -135,7 +136,7 @@ fn tabs(f: &mut Frame, area: Rect, app: &App) {
         let key = app.tab_key(tab).unwrap_or('·');
         let missing = tab.service().is_some_and(|s| !app.has_library(s) && !app.looking_for(s));
         if active {
-            spans.push(Span::styled(format!(" {key} {} ", tab.title()), Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)));
+            spans.push(Span::styled(format!(" {key} {} ", tab.title()), Style::new().fg(theme::on_accent()).bg(theme::accent()).add_modifier(Modifier::BOLD)));
         } else if full <= room {
             spans.push(Span::styled(format!(" {key} "), accent()));
             spans.push(Span::styled(format!("{} ", tab.title()), if missing { dim() } else { Style::new() }));
@@ -220,7 +221,7 @@ fn crumbs(f: &mut Frame, area: Rect, app: &App, node: &Node) {
         }
     }
     if app.is_favorite_node(node) {
-        spans.push(Span::styled(" ♥", Style::new().fg(HEART)));
+        spans.push(Span::styled(" ♥", Style::new().fg(theme::heart())));
     }
 
     f.render_widget(Line::from(spans), Rect::new(area.x, area.y, room.min(area.width), 1));
@@ -313,7 +314,7 @@ fn list(buf: &mut Buffer, area: Rect, app: &App, node: &Node, entries: &Arc<Vec<
                 let left = vec![Span::raw("  "), Span::raw(label.clone())];
                 let mut right = Vec::new();
                 if app.is_favorite_node(target) {
-                    right.push(Span::styled("♥ ", paint(Style::new().fg(HEART))));
+                    right.push(Span::styled("♥ ", paint(Style::new().fg(theme::heart()))));
                 }
                 if let Some((glyph, style)) = mark(*badge) {
                     right.push(Span::styled(format!("{glyph} "), paint(style)));
@@ -386,7 +387,7 @@ fn song_row(app: &App, song: &Song, rows: Rows, playing: bool, plain: bool, w: u
 
     let mut right = Vec::new();
     if app.is_favorite(&song.uri) {
-        right.push(Span::styled("♥ ", paint(Style::new().fg(HEART))));
+        right.push(Span::styled("♥ ", paint(Style::new().fg(theme::heart()))));
     }
     if let Some((glyph, style)) = mark(song.source()) {
         right.push(Span::styled(format!("{glyph} "), paint(style)));
@@ -505,7 +506,7 @@ fn mark(source: Source) -> Option<(&'static str, Style)> {
         Service::Tidal => "◆",
         Service::Qobuz => "●",
     };
-    Some((glyph, if source.hires() { Style::new().fg(HIRES) } else { accent() }))
+    Some((glyph, if source.hires() { Style::new().fg(theme::yellow()) } else { accent() }))
 }
 
 /// `◆ TIDAL HI-RES`
@@ -629,7 +630,7 @@ fn details(app: &App, song: &Song) -> Vec<Line<'static>> {
     field(&mut lines, "Source", source, style);
     field(&mut lines, "Format", fmt_audio(&song.format), Style::new());
     if app.is_favorite(&song.uri) {
-        field(&mut lines, "", "♥ favorite".into(), Style::new().fg(HEART));
+        field(&mut lines, "", "♥ favorite".into(), Style::new().fg(theme::heart()));
     }
     if song.source() == Source::Local {
         lines.push(Line::raw(""));
@@ -775,7 +776,7 @@ fn quality(song: &Song, status: &Status) -> Vec<Span<'static>> {
     }
     // only where MPD says so: it alone knows what the device gets
     if status.bit_perfect() == Some(true) {
-        spans.push(Span::styled("✓\u{a0}bit-perfect  ", Style::new().fg(Color::Green)));
+        spans.push(Span::styled("✓\u{a0}bit-perfect  ", Style::new().fg(theme::green())));
     }
     // MPD plays, but not where it is heard
     if status.closed_output().is_some() {
@@ -1331,6 +1332,9 @@ fn popup(f: &mut Frame, title: &str, w: u16, h: u16) -> Rect {
     let h = h.min(area.height.saturating_sub(2));
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
+    if let Some(base) = theme::current().base() {
+        f.buffer_mut().set_style(rect, base);
+    }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(dim())
@@ -1359,6 +1363,7 @@ fn help(f: &mut Frame, app: &App) {
         ("z x y c", "random, repeat, single, consume"),
         ("v  V", "next and previous meter, or none"),
         ("M", "meters with pixels, or with dots"),
+        ("P  O", "next and previous theme (colours)"),
         ("", ""),
         ("D", "clear the queue"),
         ("Z", "shuffle the queue"),
@@ -1422,7 +1427,7 @@ fn help(f: &mut Frame, app: &App) {
             }
         }
     }
-    legend.push(Span::styled("♥", Style::new().fg(HEART)));
+    legend.push(Span::styled("♥", Style::new().fg(theme::heart())));
     legend.push(Span::styled(" favorite", dim()));
     if services.is_empty() && app.online {
         legend.push(Span::styled("   This MPD has only local music: no Tidal, no Qobuz.", dim()));

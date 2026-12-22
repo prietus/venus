@@ -18,6 +18,7 @@ use ratatui_image::protocol::sixel::Sixel;
 
 use crate::gfx::{Paint, Pixmap, Point, arc};
 use crate::meters::{CROSSED_MARKS, CURVE_DB, CURVE_HZ, VU_MARKS, VU_MINOR_MARKS, across, bands, bend, lift, nodes, up};
+use crate::theme;
 use crate::vu::{self, Kind, Meter};
 
 /// The id of the image of the meter in kitty: always the same one, so
@@ -38,12 +39,34 @@ const PIXELS_ITERM2: usize = 1_000_000;
 /// no more of them than one in this time.
 const SLOW_STEP: Duration = Duration::from_millis(70);
 
+// The colours of the meters where the terminal has its own ones; a
+// theme brings others.
 const ACCENT: Paint = Paint(110, 166, 245, 1.0);
 const RED: Paint = Paint(240, 100, 118, 1.0);
 const GREEN: Paint = Paint(126, 206, 128, 1.0);
 const AMBER: Paint = Paint(232, 184, 96, 1.0);
 /// On the background of the terminal, light or dark.
 const FAINT: Paint = Paint(132, 140, 156, 0.9);
+
+fn accent() -> Paint {
+    theme::current().paint(|p| p.accent).unwrap_or(ACCENT)
+}
+
+fn red() -> Paint {
+    theme::current().paint(|p| p.red).unwrap_or(RED)
+}
+
+fn green() -> Paint {
+    theme::current().paint(|p| p.green).unwrap_or(GREEN)
+}
+
+fn amber() -> Paint {
+    theme::current().paint(|p| p.yellow).unwrap_or(AMBER)
+}
+
+fn faint() -> Paint {
+    theme::current().paint(|p| p.faint).map_or(FAINT, |paint| paint.alpha(0.9))
+}
 
 /// What a dial with needles is drawn with.  It has no face of its own:
 /// the terminal shows through, so the colours are chosen for a dark or
@@ -58,10 +81,13 @@ struct Ink {
 
 impl Ink {
     fn on(light: bool) -> Ink {
-        if light {
+        let theme = theme::current();
+        if let (Some(needle), Some(scale)) = (theme.paint(|p| p.text), theme.paint(|p| p.faint)) {
+            Ink { needle, other: accent(), scale, red: red() }
+        } else if light {
             Ink { needle: Paint(30, 34, 44, 1.0), other: Paint(28, 104, 208, 1.0), scale: Paint(84, 92, 108, 0.9), red: Paint(208, 52, 74, 1.0) }
         } else {
-            Ink { needle: Paint(236, 240, 247, 1.0), other: ACCENT, scale: Paint(170, 178, 194, 0.85), red: RED }
+            Ink { needle: Paint(236, 240, 247, 1.0), other: accent(), scale: Paint(170, 178, 194, 0.85), red: red() }
         }
     }
 }
@@ -136,9 +162,15 @@ impl MeterArt {
         }
     }
 
-    /// Is the background of the terminal light?
+    /// What is behind the pictures: the background of the theme, or
+    /// that of the terminal.
+    fn backdrop(&self) -> [u8; 3] {
+        theme::current().ground().unwrap_or(self.ground)
+    }
+
+    /// Is that background light?
     pub fn light(&self) -> bool {
-        let [r, g, b] = self.ground;
+        let [r, g, b] = self.backdrop();
         0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32 > 140.0
     }
 
@@ -150,6 +182,8 @@ impl MeterArt {
         if !self.active() || rect.width == 0 || rect.height == 0 {
             return false;
         }
+        // another theme, another picture
+        let key = key ^ (theme::index() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         if self.key == Some(key) && self.place == rect {
             if let Some(protocol) = &self.shown {
                 f.render_widget(Image::new(protocol), rect);
@@ -221,10 +255,16 @@ impl MeterArt {
                 ProtocolType::Kitty => {
                     Kitty::new(pixmap.into_image(), size, self.id, self.tmux, self.compress, self.shared_memory).map(Protocol::Kitty)
                 }
-                ProtocolType::Iterm2 => crate::iterm::protocol(&pixmap.into_image(), size, self.tmux).ok_or(Errors::NoCap),
+                ProtocolType::Iterm2 => {
+                    // behind its pictures is the terminal, not the theme
+                    if let Some(ground) = theme::current().ground() {
+                        pixmap.flatten(ground);
+                    }
+                    crate::iterm::protocol(&pixmap.into_image(), size, self.tmux).ok_or(Errors::NoCap)
+                }
                 ProtocolType::Sixel => {
                     // sixel knows no translucent pixels
-                    pixmap.flatten(self.ground);
+                    pixmap.flatten(self.backdrop());
                     Sixel::new(pixmap.into_image(), size, self.tmux).map(Protocol::Sixel)
                 }
                 ProtocolType::Halfblocks => return false,
@@ -313,7 +353,7 @@ pub fn draw(f: &mut Frame, area: Rect, meter: &Meter, kind: Kind, art: &mut Mete
 
         Kind::Curve => {
             // the nodes are a little darker than a dark terminal
-            let [r, g, b] = art.ground;
+            let [r, g, b] = art.backdrop();
             let hole = if art.light() { Paint(255, 255, 255, 1.0) } else { Paint(r / 2, g / 2, b / 2, 1.0) };
             let (mut p, _, ch) = art.canvas(area.width, area.height);
             curve(&mut p, meter, unit(ch), hole);
@@ -474,7 +514,7 @@ fn columns(points: &[Point]) -> (usize, Vec<f32>) {
 fn history(p: &mut Pixmap, meter: &Meter, step: f32, u: f32) {
     let (w, h) = (p.w as f32, p.h as f32);
     let floor = h - 1.0 * u;
-    p.line((0.0, floor), (w, floor), 1.0 * u, FAINT.alpha(0.6));
+    p.line((0.0, floor), (w, floor), 1.0 * u, faint().alpha(0.6));
 
     // from 0 to 1 up the meter: -40 dB at the bottom, 0 dB at the top
     let up = |v: f32| if v <= 0.0 { 0.0 } else { (1.0 + 20.0 * v.log10() / 40.0).clamp(0.0, 1.0) };
@@ -489,9 +529,9 @@ fn history(p: &mut Pixmap, meter: &Meter, step: f32, u: f32) {
     let levels: Vec<Point> = meter.history.iter().skip(from).enumerate().map(|(i, (_, rms))| (x(i), y(*rms))).collect();
 
     let (x0, tops) = columns(&levels);
-    p.area(x0, &tops, floor, ACCENT.alpha(0.32));
-    p.stroke(&peaks, 1.1 * u, FAINT);
-    p.stroke(&levels, 1.6 * u, ACCENT);
+    p.area(x0, &tops, floor, accent().alpha(0.32));
+    p.stroke(&peaks, 1.1 * u, faint());
+    p.stroke(&levels, 1.6 * u, accent());
 }
 
 // ---- the spectrum --------------------------------------------------------
@@ -513,15 +553,15 @@ fn spectrum(p: &mut Pixmap, meter: &Meter, mirrored: bool, cell_width: f32, u: f
         let x = x0 + i as f32 * slot;
         let up = (lift(*now) * tall).max(1.2 * u);
         if mirrored {
-            p.round_rect(x, base - up, bar, 2.0 * up, 1.4 * u, ACCENT);
+            p.round_rect(x, base - up, bar, 2.0 * up, 1.4 * u, accent());
         } else {
-            p.round_rect(x, base - up, bar, up, 1.4 * u, ACCENT);
+            p.round_rect(x, base - up, bar, up, 1.4 * u, accent());
         }
         if *held > now + 0.03 {
             let at = (lift(*held) * tall).min(tall);
-            p.round_rect(x, base - at - mark / 2.0, bar, mark, 0.0, FAINT);
+            p.round_rect(x, base - at - mark / 2.0, bar, mark, 0.0, faint());
             if mirrored {
-                p.round_rect(x, base + at - mark / 2.0, bar, mark, 0.0, FAINT);
+                p.round_rect(x, base + at - mark / 2.0, bar, mark, 0.0, faint());
             }
         }
     }
@@ -549,7 +589,7 @@ fn curve(p: &mut Pixmap, meter: &Meter, u: f32, hole: Paint) {
     let thin = (0.7 * u).max(1.0);
 
     if labelled {
-        let (grid, name) = (FAINT.alpha(0.24), FAINT.alpha(0.95));
+        let (grid, name) = (faint().alpha(0.24), faint().alpha(0.95));
         for (hz, label) in CURVE_HZ {
             let x = from + across(hz) * wide;
             p.line((x, top), (x, floor), thin, grid);
@@ -569,10 +609,10 @@ fn curve(p: &mut Pixmap, meter: &Meter, u: f32, hole: Paint) {
         // its frame, a side at a time: a line costs what it spans
         let corners = [(from, top), (w - 1.0, top), (w - 1.0, floor), (from, floor), (from, top)];
         for side in corners.windows(2) {
-            p.line(side[0], side[1], thin, FAINT.alpha(0.3));
+            p.line(side[0], side[1], thin, faint().alpha(0.3));
         }
     } else {
-        p.line((0.0, floor), (w, floor), thin, FAINT.alpha(0.3));
+        p.line((0.0, floor), (w, floor), thin, faint().alpha(0.3));
     }
 
     let line = |pick: fn(&(f32, f32)) -> f32| -> Vec<Point> {
@@ -587,14 +627,14 @@ fn curve(p: &mut Pixmap, meter: &Meter, u: f32, hole: Paint) {
     let now = line(|band| band.1);
     let tops: Vec<f32> = now.iter().map(|point| point.1).collect();
     let now = fewer(&now);
-    p.fading_area(x0, &tops, (top, floor), ACCENT.alpha(0.42), 0.08);
-    p.stroke(&fewer(&line(|band| band.0)), 1.0 * u, FAINT.alpha(0.6));
-    p.stroke(&now, 4.6 * u, ACCENT.alpha(0.22));
-    p.stroke(&now, 1.8 * u, ACCENT);
+    p.fading_area(x0, &tops, (top, floor), accent().alpha(0.42), 0.08);
+    p.stroke(&fewer(&line(|band| band.0)), 1.0 * u, faint().alpha(0.6));
+    p.stroke(&now, 4.6 * u, accent().alpha(0.22));
+    p.stroke(&now, 1.8 * u, accent());
 
     for (x, band) in nodes(bands.len()) {
         let center = (from + x * wide, y(bands[band].1));
-        p.disc(center, 4.2 * u, ACCENT);
+        p.disc(center, 4.2 * u, accent());
         p.disc(center, 2.7 * u, hole);
     }
 }
@@ -612,15 +652,15 @@ fn scope(p: &mut Pixmap, meter: &Meter, u: f32) {
 
     // the dial: a circle, the axis of each channel and those of what
     // they share and what tells them apart
-    p.stroke(&arc((cx, cy), radius, 0.0, std::f32::consts::TAU), 1.1 * u, FAINT.alpha(0.8));
+    p.stroke(&arc((cx, cy), radius, 0.0, std::f32::consts::TAU), 1.1 * u, faint().alpha(0.8));
     for i in 0..4 {
         let a = i as f32 * std::f32::consts::FRAC_PI_4;
         let (dx, dy) = ((radius - 3.0 * u) * a.cos(), (radius - 3.0 * u) * a.sin());
-        p.line((cx - dx, cy + dy), (cx + dx, cy - dy), 0.9 * u, FAINT.alpha(0.3));
+        p.line((cx - dx, cy + dy), (cx + dx, cy - dy), 0.9 * u, faint().alpha(0.3));
     }
     let corner = radius * 0.80;
-    p.text((cx - corner, cy - corner), 7.0 * u, "L", FAINT);
-    p.text((cx + corner, cy - corner), 7.0 * u, "R", FAINT);
+    p.text((cx - corner, cy - corner), 7.0 * u, "L", faint());
+    p.text((cx + corner, cy - corner), 7.0 * u, "R", faint());
 
     // the oldest first, so that the newest are on top
     let count = meter.trail.len();
@@ -631,7 +671,7 @@ fn scope(p: &mut Pixmap, meter: &Meter, u: f32) {
         let far = mid.hypot(side);
         let gain = if far > 1e-6 { far.min(1.0).powf(0.6) / far } else { 0.0 };
         let at = (cx + side * gain * (radius - 3.0 * u), cy - mid * gain * (radius - 3.0 * u));
-        p.disc(at, 1.25 * u, if i * 3 < count { ACCENT } else { ACCENT.alpha(0.38) });
+        p.disc(at, 1.25 * u, if i * 3 < count { accent() } else { accent().alpha(0.38) });
     }
 }
 
@@ -652,8 +692,8 @@ fn segments(p: &mut Pixmap, meter: &Meter, count: usize, cell_width: f32, cell_h
         let held = (peak > vu::MIN_DB).then(|| place(peak).saturating_sub(1));
         let y = ch as f32 * cell_height + cell_height * 0.2;
         for i in 0..count {
-            let colour = if i >= crit { RED } else if i >= warn { AMBER } else { GREEN };
-            let paint = if i < lit || held == Some(i) { colour } else { FAINT.alpha(0.3) };
+            let colour = if i >= crit { red() } else if i >= warn { amber() } else { green() };
+            let paint = if i < lit || held == Some(i) { colour } else { faint().alpha(0.3) };
             p.round_rect(i as f32 * cell_width + cell_width * 0.12, y, cell_width * 0.76, cell_height * 0.6, 1.3 * u, paint);
         }
     }
@@ -721,7 +761,8 @@ mod tests {
         assert!(lit > 600 * 160 / 20, "{lit}");
 
         // a meter at rest: the curve lies on the floor, under its scales
-        let accent = |p: &Pixmap, rows: usize| p.bytes().chunks(4).take(600 * rows).filter(|px| px[3] > 0 && px[..3] == [ACCENT.0, ACCENT.1, ACCENT.2]).count();
+        let line = [ACCENT.0, ACCENT.1, ACCENT.2];
+        let accent = |p: &Pixmap, rows: usize| p.bytes().chunks(4).take(600 * rows).filter(|px| px[3] > 0 && px[..3] == line).count();
         let hole = Paint(12, 13, 16, 1.0);
         let mut still = Pixmap::new(600, 160);
         curve(&mut still, &Meter::new_still(), 1.0, hole);
@@ -749,7 +790,13 @@ mod tests {
             let (cw, ch) = (10.0 * scale, 20.0 * scale);
             let u = unit(ch);
             let (w, h) = ((60.0 * cw) as usize, (8.0 * ch) as usize);
-            const GROUNDS: [(&str, [u8; 3]); 2] = [("dark", [24, 26, 32]), ("light", [244, 244, 240])];
+            // on a dark and on a light terminal, or in a theme
+            let themed = theme::for_pictures();
+            let grounds: Vec<(&str, [u8; 3])> = match themed {
+                Some((name, ground, _)) => vec![(name, ground)],
+                None => vec![("dark", [24, 26, 32]), ("light", [244, 244, 240])],
+            };
+            let is_light = |shade: &str| themed.map_or(shade == "light", |(_, _, light)| light);
             let on = |p: &Pixmap, ground: [u8; 3], file: String| {
                 let mut q = Pixmap::new(p.w, p.h);
                 q.round_rect(0.0, 0.0, p.w as f32, p.h as f32, 0.0, Paint(ground[0], ground[1], ground[2], 1.0));
@@ -758,7 +805,7 @@ mod tests {
             };
             let save = |name: &str, mut p: Pixmap| {
                 // on a dark and on a light terminal
-                for (shade, ground) in GROUNDS {
+                for (shade, ground) in grounds.iter().copied() {
                     on(&p, ground, format!("{dir}/{name}-{tag}-{shade}.png"));
                 }
                 // and as sixel shows it
@@ -768,8 +815,8 @@ mod tests {
 
             // the dials are drawn for the terminal they are on
             let c = (h as f32 / 72.0).min(w as f32 / 168.0);
-            for (shade, ground) in GROUNDS {
-                let ink = Ink::on(shade == "light");
+            for (shade, ground) in grounds.iter().copied() {
+                let ink = Ink::on(is_light(shade));
                 let mut p = Pixmap::new((2.0 * 27.0 * cw + 2.0 * cw) as usize, h);
                 for (i, name) in ["L", "R"].into_iter().enumerate() {
                     dial(&mut p, (i as f32 * 29.0 * cw, 27.0 * cw, h as f32), u, meter.needles[i], name, i == 0, &ink);
@@ -794,8 +841,8 @@ mod tests {
             let mut p = Pixmap::new(w, h);
             spectrum(&mut p, &meter, true, cw, u);
             save("mirror", p);
-            for (shade, ground) in GROUNDS {
-                let hole = if shade == "light" { Paint(255, 255, 255, 1.0) } else { Paint(ground[0] / 2, ground[1] / 2, ground[2] / 2, 1.0) };
+            for (shade, ground) in grounds.iter().copied() {
+                let hole = if is_light(shade) { Paint(255, 255, 255, 1.0) } else { Paint(ground[0] / 2, ground[1] / 2, ground[2] / 2, 1.0) };
                 let mut p = Pixmap::new(w, h);
                 curve(&mut p, &meter, u, hole);
                 on(&p, ground, format!("{dir}/curve-{tag}-{shade}.png"));

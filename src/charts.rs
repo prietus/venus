@@ -18,7 +18,8 @@ use crate::app::App;
 use crate::gfx::{Paint, Pixmap};
 use crate::meter_art::MeterArt;
 use crate::stats::{Bucket, Library, Page, QUALITIES, Rank, SOURCES, Summary, fmt_axis, fmt_short, fmt_span, scale_top};
-use crate::ui::{ACCENT, accent, bold, dim, fit, red, spinner, width};
+use crate::theme::{self, THEMES};
+use crate::ui::{accent, bold, dim, fit, red, spinner, width};
 
 /// The images of a page; each chart has its own.
 const SLOTS: usize = 6;
@@ -31,6 +32,9 @@ struct Look {
     /// Is the background of the terminal light?
     light: bool,
     pixels: bool,
+    /// Which of [`THEMES`]: one with colours of its own has them
+    /// here too.
+    theme: usize,
 }
 
 const SERIES_DARK: [(u8, u8, u8); 4] = [(0x33, 0x8c, 0xed), (0xe7, 0x66, 0x24), (0x00, 0xa8, 0x88), (0xd2, 0x8e, 0x05)];
@@ -45,7 +49,11 @@ const NO_SERIES: usize = 4;
 impl Look {
     fn rgb(self, series: usize) -> (u8, u8, u8) {
         let all = if self.light { &SERIES_LIGHT } else { &SERIES_DARK };
-        all.get(series).copied().unwrap_or(GRAY)
+        THEMES[self.theme].series(series).unwrap_or_else(|| all.get(series).copied().unwrap_or(GRAY))
+    }
+
+    fn gray(self) -> (u8, u8, u8) {
+        self.rgb(NO_SERIES)
     }
 
     fn paint(self, series: usize) -> Paint {
@@ -55,7 +63,7 @@ impl Look {
 
     /// The colour of a mark made of text, e.g. in a legend.
     fn color(self, series: usize) -> Color {
-        if self.pixels {
+        if self.pixels || THEMES[self.theme].series(series).is_some() {
             let (r, g, b) = self.rgb(series);
             Color::Rgb(r, g, b)
         } else {
@@ -65,7 +73,8 @@ impl Look {
 
     /// Lines which only help to read: thin and faint.
     fn grid(self) -> Paint {
-        Paint(GRAY.0, GRAY.1, GRAY.2, 0.32)
+        let (r, g, b) = self.gray();
+        Paint(r, g, b, 0.32)
     }
 
     /// More is lighter on a dark background and darker on a light
@@ -73,7 +82,14 @@ impl Look {
     fn amount(self, t: f32) -> Paint {
         const DARK: [(f32, f32, f32); 3] = [(14.0, 61.0, 126.0), (51.0, 140.0, 237.0), (157.0, 200.0, 247.0)];
         const LIGHT: [(f32, f32, f32); 3] = [(182.0, 213.0, 248.0), (37.0, 125.0, 224.0), (14.0, 61.0, 126.0)];
-        let stops = if self.light { &LIGHT } else { &DARK };
+        // with a theme: from its accent next to its background to
+        // its accent next to its text
+        let theme = &THEMES[self.theme];
+        let own = theme.rgb(|p| p.accent).zip(theme.rgb(|p| p.ground)).zip(theme.rgb(|p| p.text)).map(|((accent, ground), text)| {
+            let wide = |c: (u8, u8, u8)| (c.0 as f32, c.1 as f32, c.2 as f32);
+            [wide(theme::mix(ground, accent, 0.3)), wide(accent), wide(theme::mix(accent, text, 0.6))]
+        });
+        let stops = own.as_ref().unwrap_or(if self.light { &LIGHT } else { &DARK });
         let t = t.clamp(0.0, 1.0) * 2.0;
         let (a, b, k) = if t < 1.0 { (stops[0], stops[1], t) } else { (stops[1], stops[2], t - 1.0) };
         let mix = |x: f32, y: f32| (x + (y - x) * k).round() as u8;
@@ -276,7 +292,7 @@ fn paint_heat(p: &mut Pixmap, cell: (f32, f32), look: Look, each: u16, hours: &[
     for (day, row) in hours.iter().enumerate() {
         for (hour, secs) in row.iter().enumerate() {
             let t = level(*secs);
-            let paint = if t > 0.0 { look.amount(t) } else { Paint(GRAY.0, GRAY.1, GRAY.2, 0.22) };
+            let paint = if t > 0.0 { look.amount(t) } else { look.grid().alpha(0.7) };
             let (x, y) = (hour as f32 * each as f32 * cw, day as f32 * ch);
             p.round_rect(x + gap, y + gap, each as f32 * cw - 2.0 * gap, ch - 2.0 * gap, 3.0 * u, paint);
         }
@@ -621,7 +637,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     // the pages, and at the right the time they are about
     let mut spans = Vec::new();
     for p in Page::ALL {
-        let style = if p == page { Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new() };
+        let style = if p == page { Style::new().fg(theme::on_accent()).bg(theme::accent()).add_modifier(Modifier::BOLD) } else { Style::new() };
         spans.push(Span::styled(format!(" {} ", p.title()), style));
         spans.push(Span::raw("  "));
     }
@@ -642,7 +658,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     for art in &mut arts {
         art.on = app.art.on;
     }
-    let look = Look { light: app.art.light(), pixels: app.art.active() };
+    let look = Look { light: app.art.light(), pixels: app.art.active(), theme: theme::index() };
     let scroll = app.stats.scroll;
 
     if page == Page::Library {
@@ -726,8 +742,13 @@ mod tests {
 
         for (scale, tag) in [(1.0f32, "1x"), (2.0, "2x")] {
             let (cw, ch) = (9.0 * scale, 18.0 * scale);
-            for (shade, ground, light) in [("dark", [24u8, 26, 32], false), ("light", [244, 244, 240], true)] {
-                let look = Look { light, pixels: true };
+            // on a dark and on a light terminal, or in a theme
+            let grounds = match theme::for_pictures() {
+                Some(themed) => vec![themed],
+                None => vec![("dark", [24u8, 26, 32], false), ("light", [244, 244, 240], true)],
+            };
+            for (shade, ground, light) in grounds {
+                let look = Look { light, pixels: true, theme: theme::index() };
                 let save = |name: &str, p: Pixmap| {
                     let mut q = Pixmap::new(p.w, p.h);
                     q.round_rect(0.0, 0.0, p.w as f32, p.h as f32, 0.0, Paint(ground[0], ground[1], ground[2], 1.0));
@@ -760,8 +781,8 @@ mod tests {
 
     #[test]
     fn colours() {
-        let dark = Look { light: false, pixels: true };
-        let light = Look { light: true, pixels: true };
+        let dark = Look { light: false, pixels: true, theme: 0 };
+        let light = Look { light: true, pixels: true, theme: 0 };
         // more is further from the background
         let sum = |p: Paint| p.0 as u32 + p.1 as u32 + p.2 as u32;
         assert!(sum(dark.amount(0.1)) < sum(dark.amount(0.5)) && sum(dark.amount(0.5)) < sum(dark.amount(1.0)));
@@ -769,8 +790,8 @@ mod tests {
         // what is unknown has no colour of the parts
         assert_eq!(dark.rgb(NO_SERIES), GRAY);
         assert_eq!(dark.color(0), Color::Rgb(0x33, 0x8c, 0xed));
-        assert_eq!(Look { light: false, pixels: false }.color(1), Color::Yellow);
-        assert_eq!(Look { light: false, pixels: false }.color(NO_SERIES), Color::DarkGray);
+        assert_eq!(Look { light: false, pixels: false, theme: 0 }.color(1), Color::Yellow);
+        assert_eq!(Look { light: false, pixels: false, theme: 0 }.color(NO_SERIES), Color::DarkGray);
     }
 
     #[test]

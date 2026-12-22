@@ -146,6 +146,26 @@ take a whole picture each time, so there the meters move a little less
 smoothly.  The dial with a needle is that of
 [mopytui](https://github.com/prietus/mopytui).
 
+## The colours
+
+Without a theme venus has the colours of the terminal and no background
+of its own, so it looks like everything else there.  A theme brings its
+own colours, for the text, the meters and the charts alike:
+
+| | |
+|---|---|
+| dark | `gruvbox-dark`, `nord`, `tokyo-night`, `catppuccin-mocha` |
+| light | `gruvbox-light`, `solarized-light`, `catppuccin-latte`, `rose-pine-dawn` |
+
+`P` goes to the next one and `O` to the one before; `terminal` is the
+one without a theme.  `--theme NAME` (or `VENUS_THEME`) says which to
+start with:
+
+    venus --theme tokyo-night
+    export VENUS_THEME=catppuccin-latte
+
+A theme needs a terminal with 24-bit colours.
+
 ## The media keys and the desktop (Linux)
 
 While venus runs on Linux, it is a media player of the desktop
