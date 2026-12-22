@@ -12,6 +12,7 @@ mod meters;
 mod stats;
 mod model;
 mod mpd;
+mod mpris;
 mod streaming;
 mod ui;
 mod vu;
@@ -52,9 +53,12 @@ Options:
                         spectrum, mirror, curve, scope, vu, or off
       --dots            draw the meters with dots also where the terminal
                         shows images (kitty, sixel, iterm2)
+      --no-mpris        do not be a media player of the desktop (Linux:
+                        media keys, playerctl, the desktop's controls)
 
 The environment variables VENUS_PROTOCOL, VENUS_VU and VENUS_METER set the
-defaults of --protocol, --vu and --meter; VENUS_DOTS=1 is --dots.
+defaults of --protocol, --vu and --meter; VENUS_DOTS=1 is --dots and
+VENUS_MPRIS=0 is --no-mpris.
 VENUS_LANG (e.g. es) is the language of the biographies; the default is
 the language of the system.
 
@@ -68,6 +72,8 @@ struct Args {
     meter: Option<Option<vu::Kind>>,
     /// Draw the meters with dots, whatever the terminal can do.
     dots: bool,
+    /// Be a media player of the desktop, where there is such a thing.
+    mpris: bool,
 }
 
 /// What to ask the terminal, besides whether it shows images: the
@@ -107,7 +113,8 @@ fn parse_protocol(name: &str) -> Result<ProtocolType> {
 }
 
 fn parse_args() -> Result<Option<Args>> {
-    let mut args = Args { address: None, protocol: None, vu: None, meter: None, dots: false };
+    let mut args = Args { address: None, protocol: None, vu: None, meter: None, dots: false, mpris: true };
+    args.mpris = std::env::var("VENUS_MPRIS").map_or(true, |v| v != "0");
     args.dots = std::env::var("VENUS_DOTS").is_ok_and(|v| !v.is_empty() && v != "0");
     if let Ok(name) = std::env::var("VENUS_PROTOCOL") {
         if !name.is_empty() {
@@ -138,6 +145,7 @@ fn parse_args() -> Result<Option<Args>> {
                 args.protocol = Some(parse_protocol(&name)?);
             }
             "--dots" => args.dots = true,
+            "--no-mpris" => args.mpris = false,
             "--vu" => {
                 let Some(source) = it.next() else {
                     bail!("{arg} needs a source");
@@ -204,8 +212,10 @@ async fn run(args: Args) -> Result<()> {
     }
     .map(vu::Meter::new);
 
+    let desktop = if args.mpris { mpris::start(events_tx.clone()) } else { None };
     let mut app = App::new(target.label(), picker, meter, jobs, ctl_tx, events_tx);
     app.art.on = !args.dots;
+    app.desktop = desktop;
     match args.meter {
         Some(Some(kind)) => {
             if let Some(meter) = app.meter.as_mut() {
@@ -247,6 +257,9 @@ async fn run(args: Args) -> Result<()> {
         }
     };
 
+    if let Some(desktop) = &app.desktop {
+        desktop.close();
+    }
     ratatui::restore();
     result
 }

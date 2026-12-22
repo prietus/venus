@@ -324,6 +324,11 @@ pub struct App {
     ctl: UnboundedSender<Ctl>,
     events: UnboundedSender<Event>,
 
+    /// The way to tell the desktop what plays, see [`crate::mpris`].
+    pub desktop: Option<crate::mpris::Handle>,
+    /// The cover which the desktop has been given.
+    desktop_cover: Option<String>,
+
     pub dirty: bool,
     pub quit: bool,
     pub ticks: u64,
@@ -415,6 +420,8 @@ impl App {
             workers: jobs.into_iter().map(|jobs| Worker { jobs, busy: false }).collect(),
             ctl,
             events,
+            desktop: None,
+            desktop_cover: None,
             dirty: true,
             quit: false,
             ticks: 0,
@@ -1052,6 +1059,28 @@ impl App {
         let _ = self.ctl.send(request);
     }
 
+    /// What plays, as the desktop is told; nothing where MPD is gone.
+    fn playing_now(&self) -> crate::mpris::Now {
+        crate::mpris::Now::of(self.status.as_ref().filter(|_| self.online), self.current.as_ref())
+    }
+
+    /// Tells the desktop what plays, and gives it the cover once that
+    /// is there.
+    fn tell_desktop(&mut self) {
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
+        let now = self.playing_now();
+        let cover = now.track.as_ref().map(|t| t.cover.clone());
+        desktop.tell(now);
+        if let Some(key) = cover.filter(|key| self.desktop_cover.as_ref() != Some(key)) {
+            if let Some(Some(image)) = self.covers.get(&key) {
+                desktop.cover(&key, image.clone());
+                self.desktop_cover = Some(key);
+            }
+        }
+    }
+
     fn run(&self, commands: Vec<String>, done: Option<String>) {
         self.ctl(Ctl::Run { commands, done });
     }
@@ -1121,6 +1150,7 @@ impl App {
                         self.covers.remove(&old);
                     }
                 }
+                self.tell_desktop();
             }
 
             Event::Resolved { worker, uri, label, page, result } => {
@@ -1218,6 +1248,17 @@ impl App {
                 if self.follow_playing {
                     self.select_playing();
                 }
+                self.tell_desktop();
+            }
+
+            Event::Desktop(command) => {
+                if command == crate::mpris::Command::Quit {
+                    self.quit = true;
+                }
+                let commands = command.commands(&self.playing_now());
+                if !commands.is_empty() && self.online {
+                    self.run(commands, None);
+                }
             }
 
             Event::Done(text) => self.say(text, false),
@@ -1295,6 +1336,7 @@ impl App {
                 for worker in &mut self.workers {
                     worker.busy = false;
                 }
+                self.tell_desktop();
             }
 
             Event::Proto(key, proto) => {

@@ -95,8 +95,8 @@ package `venus-git` from what is on GitHub:
     venus --vu bee.local:6603 --meter spectrum bee.local
 
 `venus --help` lists the options; `VENUS_PROTOCOL`, `VENUS_VU`,
-`VENUS_METER`, `VENUS_DOTS` and `VENUS_LANG` set defaults.  Press `?`
-for the keys.
+`VENUS_METER`, `VENUS_DOTS`, `VENUS_MPRIS` and `VENUS_LANG` set
+defaults.  Press `?` for the keys.
 
 Inside tmux, covers and meters drawn with pixels need
 `set -g allow-passthrough on`.
@@ -141,6 +141,24 @@ same machine gets each frame through shared memory.  Sixel and iTerm2
 take a whole picture each time, so there the meters move a little less
 smoothly.  The dial with a needle is that of
 [mopytui](https://github.com/prietus/mopytui).
+
+## The media keys and the desktop (Linux)
+
+While venus runs on Linux, it is a media player of the desktop
+([MPRIS](https://specifications.freedesktop.org/mpris-spec/latest/),
+`org.mpris.MediaPlayer2.venus` on the session bus): the media keys,
+the media controls of GNOME, KDE and others, bars like waybar, and
+`playerctl` show the song with its cover and can play, pause, skip,
+seek, set the volume, random and repeat.  MPD may be on another
+machine: the desktop talks to venus, and venus to MPD.
+
+    playerctl -p venus metadata
+    playerctl -p venus play-pause
+
+`--no-mpris` or `VENUS_MPRIS=0` turns this off.  Without a session bus
+(a console, a remote shell) there is nothing to turn off.  The cover is
+given to the desktop as a file in `~/.cache/venus/mpris`, which is
+removed when venus ends.
 
 ## What MPD does not tell (yet)
 

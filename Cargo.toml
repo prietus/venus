@@ -26,3 +26,6 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6.8", default-features = false, features = ["service", "tokio"] }

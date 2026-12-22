@@ -110,6 +110,9 @@ pub enum Event {
     History { worker: usize, from: usize, result: Result<Vec<Play>, String> },
     Library { worker: usize, result: Result<Library, String> },
     Status(Status, Option<Song>),
+    /// The desktop asks for this, see [`crate::mpris`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Desktop(crate::mpris::Command),
     Done(String),
     Failed(String),
     Changed(Vec<String>),
