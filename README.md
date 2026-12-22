@@ -16,7 +16,7 @@ well.
 | `4` | Artists | all album artists; each one opens its albums |
 | `5` | Tidal | Home, For You, Explore, genres, moods, HiRes, mixes, new releases, your albums, artists, playlists, tracks |
 | `6` | Qobuz | Discover (new releases, most streamed, press awards, Qobuzissime, ideal discography, playlists), your albums, artists, playlists, tracks |
-| `7` | Playlists | stored playlists, also those of Tidal; rename, delete, edit |
+| `7` | Playlists | stored playlists, also those of Tidal and Qobuz; rename, delete, edit |
 | `8` | Search | albums, artists and songs: local, in all of Tidal and in all of Qobuz |
 | `9` | Lyrics | lyrics which follow the song, from Tidal or lrclib.net |
 | `0` | Info | all tags of a song, its album (credits, label) and its artist (biography) |
@@ -60,12 +60,14 @@ with none `5` is Playlists; with both, Server is reached with `Tab`.
 - `t` narrows any list while you type.
 - `A` shows the whole album of a song, `e` everything of its artist,
   `r` a radio of songs like it (Tidal).
-- `f` makes a song, an album, an artist or a mix of Tidal a favorite
-  (`♥`), or not; `F` does that with the album, artist or mix which is
-  shown.  Saved mixes are in Tidal › Mixes & Radio.
+- `f` makes a song, an album or an artist of Tidal or Qobuz a favorite
+  (`♥`), or not, and so a mix of Tidal; `F` does that with the album,
+  artist or mix which is shown.  Saved mixes are in Tidal › Mixes &
+  Radio.
 - `a` adds to the queue, `w` right after what is playing, `o` replaces
-  the queue.  `p` adds to a playlist or to a new one (in Tidal, if the
-  name begins with `Tidal: `).  `S` saves the queue, `Z` shuffles it.
+  the queue.  `p` adds to a playlist or to a new one (in Tidal or
+  Qobuz, if the name begins with `Tidal: ` or `Qobuz: `).  `S` saves
+  the queue, `Z` shuffles it.
 - Covers with the Kitty graphics protocol, Sixel, the iTerm2 protocol
   or Unicode half blocks.
 - `✓ bit-perfect` next to the format of what is playing, when the DAC
@@ -173,7 +175,8 @@ do not come through it, so they are missing or approximate here:
   one place.
 - Without the command `tidalfavorite`, only songs can be favorites;
   without `tidalid`, the albums, artists and mixes in the directories
-  of Tidal (e.g. in Home) can not.
+  of Tidal (e.g. in Home) can not.  For Qobuz these are
+  `qobuzfavorite` and `qobuzid`.
 - Whether playback is bit-perfect, and the format the device really
   gets: the lines `audio` and `bitperfect` of `outputs` in the MPD
   with Tidal and Qobuz.  Without them nothing is claimed, and "To the
@@ -197,7 +200,9 @@ do not come through it, so they are missing or approximate here:
   it, Stats shows the library only.  A song counts as played when half
   of it was heard, or four minutes; the time counts in any case.
   Tidal tells no genres, so its songs are missing in the genres.
-- The favorites in Qobuz are shown, but can not be changed.
+- An MPD which does not have the playlists of Qobuz as stored
+  playlists (`Qobuz Favorites`, `Qobuz: …`) shows the favorites and
+  playlists of Qobuz, but can not change them.
 
 ## License
 

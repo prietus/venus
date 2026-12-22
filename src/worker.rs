@@ -17,10 +17,6 @@ use crate::model::{
 };
 use crate::mpd::{Conn, Error, Response, Target, all_of, filter, quote, term};
 
-/// The stored playlist which the Tidal plugin maps to the user's
-/// favorite tracks.
-pub const FAVORITES: &str = "Tidal Favorites";
-
 /// The directories which the Tidal plugin adds to each artist.
 pub const ARTIST_EXTRAS: [&str; 4] = ["Top Tracks", "Radio", "Similar Artists", "Singles & EPs"];
 
@@ -54,13 +50,23 @@ pub struct Linked {
 /// The key of the id of a mix in the responses of MPD.
 const MIX_ID: &str = "TIDAL_MIXID";
 
-/// The ids of the favorite albums, artists or mixes in Tidal.
+/// The ids of the favorite albums, artists or mixes in a service.
 pub enum Ids {
     Known(Vec<String>),
     /// This MPD does not have the command which tells them.
     Unsupported,
-    /// E.g. Tidal can not be reached now.
+    /// E.g. the service can not be reached now.
     Failed,
+}
+
+/// The favorites in one service, as MPD tells them.
+pub struct Favorites {
+    /// The favorite tracks; `None`: this MPD has none.
+    pub uris: Option<Vec<String>>,
+    pub albums: Ids,
+    pub artists: Ids,
+    /// Only Tidal has these.
+    pub mixes: Ids,
 }
 
 /// Something to load.  A worker does one of these at a time.
@@ -70,7 +76,7 @@ pub enum Job {
     Favorites,
     /// What is this directory in Tidal?  `page`: it is the list on
     /// the screen, not a row of it.
-    Resolve { uri: String, label: String, page: bool },
+    Resolve { service: Service, uri: String, label: String, page: bool },
     /// What does Tidal or Qobuz know about this?  `id`: see
     /// [`Kind::command`]; `key` and `song` come back with the answer.
     Info { service: Service, kind: Kind, id: String, key: String, song: Box<Song> },
@@ -97,12 +103,11 @@ pub enum Ctl {
 pub enum Event {
     Listing { worker: Option<usize>, node: Node, result: Result<Vec<Entry>, String> },
     Cover { worker: usize, key: String, image: Option<Arc<DynamicImage>> },
-    /// The favorite tracks (`None`: this MPD has none), and the ids
-    /// of the favorite albums, artists and mixes.
-    Favorites { worker: usize, uris: Option<Vec<String>>, albums: Ids, artists: Ids, mixes: Ids },
+    /// The favorites in each service.
+    Favorites { worker: usize, lists: Vec<(Service, Favorites)> },
     /// The answer to [`Job::Resolve`]: the kind (`album`, `artist`,
     /// `mix`, `playlist`) and the id.
-    Resolved { worker: usize, uri: String, label: String, page: bool, result: Result<(String, String), String> },
+    Resolved { worker: usize, service: Service, uri: String, label: String, page: bool, result: Result<(String, String), String> },
     /// The answer to [`Job::Info`], as MPD sends it.
     ServiceInfo { worker: usize, service: Service, kind: Kind, key: String, song: Box<Song>, result: Result<Vec<(String, String)>, String> },
     Server { worker: usize, server: Option<Server> },
@@ -396,13 +401,16 @@ async fn list(conn: &mut Conn, node: &Node, caps: &Caps) -> Result<Vec<Entry>, E
     })
 }
 
-/// Reads the response of `tidalfavorite list`.
+/// Reads the response of `tidalfavorite list` or `qobuzfavorite list`.
 fn favorite_ids(result: Result<Response, Error>, key: &str) -> Ids {
     match result {
         Ok(r) => Ids::Known(r.pairs.into_iter().filter(|(k, _)| k == key).map(|(_, v)| v).collect()),
-        // an MPD without Tidal, or with an older Tidal plugin
+        // an MPD without this service, or with an older plugin
         Err(Error::Ack { message })
-            if message.contains("unknown command") || message.contains("No Tidal database") || message.contains("Unknown type") =>
+            if message.contains("unknown command")
+                || message.contains("No Tidal database")
+                || message.contains("No Qobuz database")
+                || message.contains("Unknown type") =>
         {
             Ids::Unsupported
         }
@@ -410,17 +418,45 @@ fn favorite_ids(result: Result<Response, Error>, key: &str) -> Ids {
     }
 }
 
-/// Reads the response of `tidalid`.
+/// Asks MPD for the favorites in one service.
+async fn favorites(link: &mut Link, service: Service) -> Favorites {
+    let command = format!("listplaylist {}", quote(service.favorites()));
+    let uris = with!(link, |c| c.run(&command).await)
+        .ok()
+        .map(|r| r.pairs.into_iter().filter(|(k, _)| k == "file").map(|(_, v)| v).collect());
+
+    let (album_key, artist_key) = match service {
+        Service::Tidal => (ALBUM_ID, ARTIST_ID),
+        Service::Qobuz => (QOBUZ_ALBUM_ID, QOBUZ_ARTIST_ID),
+    };
+    let list = format!("{}favorite list", service.command());
+    let command = format!("{list} album");
+    let albums = favorite_ids(with!(link, |c| c.run(&command).await), album_key);
+    // an MPD which knows them knows the others
+    if matches!(albums, Ids::Unsupported) {
+        return Favorites { uris, albums, artists: Ids::Unsupported, mixes: Ids::Unsupported };
+    }
+
+    let command = format!("{list} artist");
+    let artists = favorite_ids(with!(link, |c| c.run(&command).await), artist_key);
+    let mixes = match service {
+        Service::Tidal => favorite_ids(with!(link, |c| c.run("tidalfavorite list mix").await), MIX_ID),
+        Service::Qobuz => Ids::Unsupported,
+    };
+    Favorites { uris, albums, artists, mixes }
+}
+
+/// Reads the response of `tidalid` or `qobuzid`.
 fn resolved(response: Response) -> Result<(String, String), String> {
     response
         .pairs
         .into_iter()
         .find_map(|(key, id)| {
             let kind = match key.as_str() {
-                ALBUM_ID => "album",
-                ARTIST_ID => "artist",
+                ALBUM_ID | QOBUZ_ALBUM_ID => "album",
+                ARTIST_ID | QOBUZ_ARTIST_ID => "artist",
                 MIX_ID => "mix",
-                "TIDAL_PLAYLISTID" => "playlist",
+                "TIDAL_PLAYLISTID" | "QOBUZ_PLAYLISTID" => "playlist",
                 _ => return None,
             };
             Some((kind.to_owned(), id))
@@ -462,23 +498,16 @@ pub async fn browse(id: usize, target: Target, mut jobs: UnboundedReceiver<Job>,
                 Event::Cover { worker: id, key, image }
             }
             Job::Favorites => {
-                let command = format!("listplaylist {}", quote(FAVORITES));
-                let uris = with!(link, |c| c.run(&command).await)
-                    .ok()
-                    .map(|r| r.pairs.into_iter().filter(|(k, _)| k == "file").map(|(_, v)| v).collect());
-                let albums = favorite_ids(with!(link, |c| c.run("tidalfavorite list album").await), ALBUM_ID);
-                let artists = favorite_ids(with!(link, |c| c.run("tidalfavorite list artist").await), ARTIST_ID);
-                let mixes = match albums {
-                    // an MPD which knows them knows the others
-                    Ids::Unsupported => Ids::Unsupported,
-                    _ => favorite_ids(with!(link, |c| c.run("tidalfavorite list mix").await), MIX_ID),
-                };
-                Event::Favorites { worker: id, uris, albums, artists, mixes }
+                let mut lists = Vec::new();
+                for service in Service::ALL {
+                    lists.push((service, favorites(&mut link, service).await));
+                }
+                Event::Favorites { worker: id, lists }
             }
-            Job::Resolve { uri, label, page } => {
-                let command = format!("tidalid {}", quote(&uri));
+            Job::Resolve { service, uri, label, page } => {
+                let command = format!("{}id {}", service.command(), quote(&uri));
                 let result = with!(link, |c| c.run(&command).await).map_err(|e| e.to_string()).and_then(resolved);
-                Event::Resolved { worker: id, uri, label, page, result }
+                Event::Resolved { worker: id, service, uri, label, page, result }
             }
             Job::Info { service, kind, id: what, key, song } => {
                 let command = kind.command(service, &what);
@@ -614,5 +643,48 @@ pub async fn idle(target: Target, events: UnboundedSender<Event>) {
             return;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(pairs: &[(&str, &str)]) -> Response {
+        Response { pairs: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), binary: Vec::new() }
+    }
+
+    #[test]
+    fn what_a_directory_is() {
+        let known = |key: &str| resolved(response(&[(key, "42")])).ok();
+        assert_eq!(known("TIDAL_ALBUMID"), Some(("album".into(), "42".into())));
+        assert_eq!(known("TIDAL_MIXID"), Some(("mix".into(), "42".into())));
+        assert_eq!(known("QOBUZ_ALBUMID"), Some(("album".into(), "42".into())));
+        assert_eq!(known("QOBUZ_ARTISTID"), Some(("artist".into(), "42".into())));
+        assert_eq!(known("QOBUZ_PLAYLISTID"), Some(("playlist".into(), "42".into())));
+        assert_eq!(known("file"), None);
+    }
+
+    #[test]
+    fn favorites_of_a_service() {
+        let ids = |result, key| match favorite_ids(result, key) {
+            Ids::Known(ids) => ids.join(","),
+            Ids::Unsupported => "unsupported".to_owned(),
+            Ids::Failed => "failed".to_owned(),
+        };
+        let list = response(&[("QOBUZ_ALBUMID", "a1"), ("QOBUZ_ARTISTID", "7"), ("QOBUZ_ALBUMID", "b2")]);
+        assert_eq!(ids(Ok(list), QOBUZ_ALBUM_ID), "a1,b2");
+        assert_eq!(ids(Ok(response(&[])), ARTIST_ID), "");
+
+        // an MPD which does not have the command, or not for this
+        let ack = |message: &str| Err(Error::Ack { message: message.to_owned() });
+        assert_eq!(ids(ack("unknown command \"qobuzfavorite\""), QOBUZ_ALBUM_ID), "unsupported");
+        assert_eq!(ids(ack("No Qobuz database"), QOBUZ_ALBUM_ID), "unsupported");
+        assert_eq!(ids(ack("Unknown type: mix"), MIX_ID), "unsupported");
+        // Qobuz can not be reached: what was known stays
+        assert_eq!(ids(ack("Failed to connect"), QOBUZ_ALBUM_ID), "failed");
+
+        assert_eq!((Service::Qobuz.favorites(), Service::Qobuz.playlist_prefix()), ("Qobuz Favorites", "Qobuz: "));
+        assert_eq!(format!("{}favorite", Service::Tidal.command()), "tidalfavorite");
     }
 }

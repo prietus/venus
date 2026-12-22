@@ -94,6 +94,32 @@ impl Service {
         }
     }
 
+    /// How the commands of MPD about it begin, e.g. `tidalfavorite`.
+    pub fn command(self) -> &'static str {
+        match self {
+            Service::Tidal => "tidal",
+            Service::Qobuz => "qobuz",
+        }
+    }
+
+    /// The stored playlist which the plugin of MPD maps to the
+    /// user's favorite tracks.
+    pub fn favorites(self) -> &'static str {
+        match self {
+            Service::Tidal => "Tidal Favorites",
+            Service::Qobuz => "Qobuz Favorites",
+        }
+    }
+
+    /// How the names of the stored playlists begin which are the
+    /// user's playlists there.
+    pub fn playlist_prefix(self) -> &'static str {
+        match self {
+            Service::Tidal => "Tidal: ",
+            Service::Qobuz => "Qobuz: ",
+        }
+    }
+
     /// The directory which contains all of these is its library.
     pub fn marks(self) -> [&'static str; 3] {
         match self {

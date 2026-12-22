@@ -20,7 +20,7 @@ use crate::streaming::Kind;
 use crate::model::{Caps, Edition, Entry, Node, PlayState, Query, Scope, Server, Service, Song, Status};
 use crate::mpd::quote;
 use crate::vu::Meter;
-use crate::worker::{Ctl, Event, FAVORITES, Ids, Job, ProtoKey};
+use crate::worker::{Ctl, Event, Ids, Job, ProtoKey};
 
 /// Do not load previews while the cursor is still moving.
 const SETTLE: Duration = Duration::from_millis(120);
@@ -212,6 +212,82 @@ pub struct Toast {
     until: Instant,
 }
 
+/// The favorites in one streaming service, as far as MPD has told
+/// them.
+struct Shelf {
+    /// The favorite tracks, in the order of the stored playlist which
+    /// contains them; `None`: this MPD has none.
+    tracks: Option<Vec<String>>,
+    /// The ids of the favorite albums and artists; `None` if MPD has
+    /// not told them (yet).
+    albums: Option<HashSet<String>>,
+    artists: Option<HashSet<String>>,
+    /// The same for the mixes which were saved (in Tidal).
+    mixes: Option<HashSet<String>>,
+    /// Does MPD have the command which tells and changes them?
+    ids: bool,
+    /// Does that command know mixes?
+    mix_ids: bool,
+}
+
+impl Shelf {
+    fn new() -> Self {
+        // assumed until MPD says that it does not know the command
+        Shelf { tracks: None, albums: None, artists: None, mixes: None, ids: true, mix_ids: true }
+    }
+
+    /// The favorites of this kind (`album`, `artist`, `mix`), if they
+    /// are known.
+    fn ids_of(&self, kind: &str) -> Option<&HashSet<String>> {
+        match kind {
+            "album" => self.albums.as_ref(),
+            "artist" => self.artists.as_ref(),
+            "mix" => self.mixes.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Takes what MPD has told.  `false`: some of it could not be
+    /// loaded, and is to be asked for again.
+    fn take(&mut self, list: crate::worker::Favorites) -> bool {
+        let mut complete = true;
+        self.tracks = list.uris;
+        match list.mixes {
+            Ids::Known(ids) => {
+                self.mix_ids = true;
+                self.mixes = Some(ids.into_iter().collect());
+            }
+            Ids::Unsupported => {
+                self.mix_ids = false;
+                self.mixes = None;
+            }
+            Ids::Failed => complete = false,
+        }
+        for (ids, set) in [(list.albums, &mut self.albums), (list.artists, &mut self.artists)] {
+            match ids {
+                Ids::Known(ids) => {
+                    self.ids = true;
+                    *set = Some(ids.into_iter().collect());
+                }
+                Ids::Unsupported => {
+                    self.ids = false;
+                    *set = None;
+                }
+                Ids::Failed => complete = false,
+            }
+        }
+        complete
+    }
+}
+
+/// Why this can not be a favorite in this service.
+fn only_these(service: Service) -> &'static str {
+    match service {
+        Service::Tidal => "Only albums, artists and mixes of Tidal can be favorites",
+        Service::Qobuz => "Only albums and artists of Qobuz can be favorites",
+    }
+}
+
 struct Worker {
     jobs: UnboundedSender<Job>,
     busy: bool,
@@ -241,25 +317,19 @@ pub struct App {
     /// after MPD tells that the song has changed.
     resync: Option<Instant>,
 
-    favorites: Option<Vec<String>>,
+    /// The favorites in each service, in the order of
+    /// [`Service::ALL`].
+    shelves: [Shelf; 2],
+    /// The favorite tracks of all services.
     favorite_set: HashSet<String>,
     favorites_wanted: bool,
-    /// The ids of the favorite albums and artists in Tidal; `None`
-    /// if MPD has not told them (yet).
-    favorite_albums: Option<HashSet<String>>,
-    favorite_artists: Option<HashSet<String>>,
-    /// The same for the mixes which were saved in Tidal.
-    favorite_mixes: Option<HashSet<String>>,
-    /// Does MPD have the command which tells and changes them?
-    favorite_ids: bool,
-    /// Does that command know mixes?
-    favorite_mix_ids: bool,
-    /// What directories of Tidal are, as far as MPD was asked: the
-    /// kind (`album`, `artist`, `mix`, `playlist`) and the id.
+    /// What directories of the services are, as far as MPD was
+    /// asked: the kind (`album`, `artist`, `mix`, `playlist`) and
+    /// the id.
     resolved: HashMap<String, (String, String)>,
-    /// Directories to ask MPD about: the path, the label, and
-    /// whether it is the list on the screen.
-    resolve_wanted: VecDeque<(String, String, bool)>,
+    /// Directories to ask MPD about: the service, the path, the
+    /// label, and whether it is the list on the screen.
+    resolve_wanted: VecDeque<(Service, String, String, bool)>,
     /// When to ask for the favorites again after that has failed.
     favorites_retry: Option<Instant>,
 
@@ -371,14 +441,9 @@ impl App {
             current: None,
             last_sync: Instant::now(),
             resync: None,
-            favorites: None,
+            shelves: [Shelf::new(), Shelf::new()],
             favorite_set: HashSet::new(),
             favorites_wanted: true,
-            favorite_albums: None,
-            favorite_artists: None,
-            favorite_mixes: None,
-            favorite_ids: true,
-            favorite_mix_ids: true,
             resolved: HashMap::new(),
             resolve_wanted: VecDeque::new(),
             favorites_retry: None,
@@ -500,75 +565,81 @@ impl App {
         self.favorite_set.contains(uri)
     }
 
-    /// Is this album, artist or mix a favorite in Tidal?
+    fn shelf(&self, service: Service) -> &Shelf {
+        &self.shelves[service as usize]
+    }
+
+    /// Is this album, artist or mix a favorite in its service?
     pub fn is_favorite_node(&self, node: &Node) -> bool {
+        let has = |service: Service, kind: &str, id: &str| self.shelf(service).ids_of(kind).is_some_and(|f| f.contains(id));
         match node {
-            Node::Album { edition: Edition::Tidal(id), .. } => self.favorite_albums.as_ref().is_some_and(|f| f.contains(id)),
-            Node::Artist { .. } => {
-                self.artist_id(node).is_some_and(|id| self.favorite_artists.as_ref().is_some_and(|f| f.contains(&id)))
-            }
-            Node::Dir(path) => match self.resolved.get(path) {
-                Some((kind, id)) => self.favorite_ids_of(kind).is_some_and(|f| f.contains(id)),
+            Node::Album { edition: Edition::Tidal(id), .. } => has(Service::Tidal, "album", id),
+            Node::Album { edition: Edition::Qobuz(id), .. } => has(Service::Qobuz, "album", id),
+            Node::Artist { .. } => Service::ALL.into_iter().any(|s| self.artist_id(s, node).is_some_and(|id| has(s, "artist", &id))),
+            Node::Dir(path) => match (self.resolved.get(path), self.service_of_dir(path)) {
+                (Some((kind, id)), Some(service)) => has(service, kind, id),
                 // everything in these directories is a favorite
-                None => self.collection(path).is_some(),
+                _ => self.collection(path).is_some(),
             },
             _ => false,
         }
     }
 
-    /// The favorites of this kind (`album`, `artist`, `mix`), if they
-    /// are known.
-    fn favorite_ids_of(&self, kind: &str) -> Option<&HashSet<String>> {
-        match kind {
-            "album" => self.favorite_albums.as_ref(),
-            "artist" => self.favorite_artists.as_ref(),
-            "mix" => self.favorite_mixes.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// If this directory is in one of the lists of favorites of
-    /// Tidal: which kind of favorite is it?
+    /// If this directory is in one of the lists of favorites of a
+    /// service: which kind of favorite is it?
     fn collection(&self, path: &str) -> Option<&'static str> {
-        let (list, name) = path.strip_prefix(self.caps.tidal.as_ref()?)?.split_once('/')?;
+        let service = self.service_of_dir(path)?;
+        let (list, name) = path.strip_prefix(self.caps.prefix(service)?)?.split_once('/')?;
         if name.contains('/') {
             return None;
         }
         match list {
             "Albums" => Some("album"),
             "Artists" => Some("artist"),
-            "Mixes & Radio" => Some("mix"),
+            "Mixes & Radio" if service == Service::Tidal => Some("mix"),
             _ => None,
         }
     }
 
-    /// Is this a directory of Tidal (but not Tidal itself)?
-    fn in_tidal(&self, path: &str) -> bool {
-        self.caps.tidal.as_ref().is_some_and(|prefix| path.len() > prefix.len() && path.starts_with(prefix.as_str()))
+    /// The service which this directory is in (but not its library
+    /// itself).
+    fn service_of_dir(&self, path: &str) -> Option<Service> {
+        Service::ALL
+            .into_iter()
+            .find(|s| self.caps.prefix(*s).is_some_and(|prefix| path.len() > prefix.len() && path.starts_with(prefix)))
     }
 
-    /// What Tidal calls this artist.  If the artist was opened by
-    /// name, the directories which Tidal adds to the list tell.
-    fn artist_id(&self, node: &Node) -> Option<String> {
+    /// What a service calls this artist.  If the artist was opened by
+    /// name, the directories which the service adds to the list tell.
+    fn artist_id(&self, service: Service, node: &Node) -> Option<String> {
         let Node::Artist { id, .. } = node else {
             return None;
         };
-        if !id.is_empty() {
+        // an artist is opened by what Tidal calls them
+        if service == Service::Tidal && !id.is_empty() {
             return Some(id.clone());
         }
 
-        let prefix = format!("{}Artist/", self.caps.tidal.as_ref()?);
+        let prefix = format!("{}Artist/", self.caps.prefix(service)?);
         self.all_entries(node)?.iter().find_map(|e| match e {
             Entry::Node { node: Node::Dir(path), .. } => {
                 let id = path.strip_prefix(&prefix)?.split('/').next()?;
-                (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_owned())
+                (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
             }
             _ => None,
         })
     }
 
+    /// The service in which this artist can be a favorite, and what
+    /// it calls them: the service of this tab first.
+    fn artist_in_service(&self, node: &Node) -> Option<(Service, String)> {
+        let mut services = Service::ALL.to_vec();
+        services.sort_by_key(|s| self.tab.service() != Some(*s));
+        services.into_iter().find_map(|s| Some((s, self.artist_id(s, node)?)))
+    }
+
     pub fn has_tidal(&self) -> bool {
-        self.caps.tidal.is_some() || self.favorites.is_some()
+        self.caps.tidal.is_some() || self.shelf(Service::Tidal).tracks.is_some()
     }
 
     /// The streaming services of this MPD: the ones it is configured
@@ -794,8 +865,8 @@ impl App {
 
     fn next_job(&mut self) -> Option<Job> {
         // the user is waiting for this
-        if let Some((uri, label, page)) = self.resolve_wanted.pop_front() {
-            return Some(Job::Resolve { uri, label, page });
+        if let Some((service, uri, label, page)) = self.resolve_wanted.pop_front() {
+            return Some(Job::Resolve { service, uri, label, page });
         }
         if let Some((service, kind, id, key, song)) = self.info_wanted.pop_front() {
             return Some(Job::Info { service, kind, id, key, song: Box::new(song) });
@@ -1128,7 +1199,10 @@ impl App {
                         self.refilter(&node);
                     }
                     Err(message) => {
-                        if matches!(self.cache.get(&node), Some(Ok(_))) {
+                        // what has gone (e.g. a favorite which is none
+                        // any more, or a deleted playlist) is no error
+                        let gone = message.contains("No such directory") || message.contains("No such playlist");
+                        if matches!(self.cache.get(&node), Some(Ok(_))) && !gone {
                             // keep showing the old one
                             self.say(message, true);
                         } else {
@@ -1153,55 +1227,34 @@ impl App {
                 self.tell_desktop();
             }
 
-            Event::Resolved { worker, uri, label, page, result } => {
+            Event::Resolved { worker, service, uri, label, page, result } => {
                 self.workers[worker].busy = false;
                 match result {
                     // in a playlist, "F" is about the album of the song
                     Ok((kind, _)) if page && kind == "playlist" => self.favorite_album_of_song(),
                     Ok((kind, id)) => {
                         self.resolved.insert(uri, (kind.clone(), id.clone()));
-                        self.toggle_favorite(&kind, &id, &label);
+                        self.toggle_favorite(service, &kind, &id, &label);
                     }
                     // not an album, artist or mix, or an older MPD:
                     // what "F" did before there were mixes
                     Err(_) if page => self.favorite_album_of_song(),
                     Err(message) if message.contains("unknown command") => {
-                        self.say("This MPD does not tell what this directory is in Tidal", true);
+                        self.say(format!("This MPD does not tell what this directory is in {}", service.name()), true);
                     }
-                    Err(message) if message.contains("Not an album") => {
-                        self.say("Only albums, artists and mixes of Tidal can be favorites", true);
-                    }
+                    Err(message) if message.contains("Not an album") => self.say(only_these(service), true),
                     Err(message) => self.say(message, true),
                 }
             }
 
-            Event::Favorites { worker, uris, albums, artists, mixes } => {
+            Event::Favorites { worker, lists } => {
                 self.workers[worker].busy = false;
-                self.favorite_set = uris.iter().flatten().cloned().collect();
-                self.favorites = uris;
-                match mixes {
-                    Ids::Known(ids) => {
-                        self.favorite_mix_ids = true;
-                        self.favorite_mixes = Some(ids.into_iter().collect());
-                    }
-                    Ids::Unsupported => {
-                        self.favorite_mix_ids = false;
-                        self.favorite_mixes = None;
-                    }
-                    Ids::Failed => self.favorites_retry = Some(Instant::now() + Duration::from_secs(5)),
-                }
-                for (ids, set) in [(albums, &mut self.favorite_albums), (artists, &mut self.favorite_artists)] {
-                    match ids {
-                        Ids::Known(ids) => {
-                            self.favorite_ids = true;
-                            *set = Some(ids.into_iter().collect());
-                        }
-                        Ids::Unsupported => {
-                            self.favorite_ids = false;
-                            *set = None;
-                        }
-                        // what was known before is better than nothing
-                        Ids::Failed => self.favorites_retry = Some(Instant::now() + Duration::from_secs(5)),
+                self.favorite_set.clear();
+                for (service, list) in lists {
+                    self.favorite_set.extend(list.uris.iter().flatten().cloned());
+                    // what was known before is better than nothing
+                    if !self.shelves[service as usize].take(list) {
+                        self.favorites_retry = Some(Instant::now() + Duration::from_secs(5));
                     }
                 }
             }
@@ -1279,7 +1332,16 @@ impl App {
                             self.favorites_wanted = true;
                         }
                         "stored_playlist" => {
-                            self.invalidate(|n| matches!(n, Node::Playlists | Node::Playlist(_)));
+                            // also where the services show their playlists
+                            let dirs: Vec<String> = Service::ALL
+                                .into_iter()
+                                .filter_map(|s| Some(format!("{}Playlists", self.caps.prefix(s)?)))
+                                .collect();
+                            self.invalidate(|n| match n {
+                                Node::Playlists | Node::Playlist(_) => true,
+                                Node::Dir(path) => dirs.iter().any(|d| path.starts_with(d.as_str())),
+                                _ => false,
+                            });
                             self.favorites_wanted = true;
                         }
                         "playlist" => self.ctl(Ctl::Queue),
@@ -1569,7 +1631,13 @@ impl App {
                             Some(format!("Removed “{title}” from {name}")),
                         ),
                         Confirm::DeletePlaylist(name) => {
-                            self.run(vec![format!("rm {}", quote(&name))], Some(format!("Deleted the playlist {name}")))
+                            let mut commands = vec![format!("rm {}", quote(&name))];
+                            // MPD deletes a playlist of a streaming
+                            // service only when it is empty
+                            if Service::ALL.into_iter().any(|s| name.starts_with(s.playlist_prefix())) {
+                                commands.insert(0, format!("playlistclear {}", quote(&name)));
+                            }
+                            self.run(commands, Some(format!("Deleted the playlist {name}")))
                         }
                     }
                 }
@@ -1623,9 +1691,13 @@ impl App {
                     self.run(commands, Some(format!("Added to {name}")));
                 }
                 None => {
-                    // a new playlist in Tidal, if these songs can be there
-                    let tidal = self.has_tidal() && uris.iter().all(|u| u.starts_with("tidal://"));
-                    let text = if tidal { "Tidal: ".to_owned() } else { String::new() };
+                    // a new playlist in the service of these songs,
+                    // if MPD keeps its playlists
+                    let service = Service::ALL.into_iter().find(|s| uris.iter().all(|u| u.starts_with(s.scheme())));
+                    let text = match service {
+                        Some(s) if self.shelf(s).tracks.is_some() => s.playlist_prefix().to_owned(),
+                        _ => String::new(),
+                    };
                     self.mode = Mode::Input { kind: Input::NewPlaylist(uris), text };
                 }
             },
@@ -2244,23 +2316,26 @@ impl App {
         self.search(Query { scope, ..query });
     }
 
-    /// Makes an album, artist or mix of Tidal a favorite, or not.
-    /// `kind`: `album`, `artist` or `mix`.
-    fn toggle_favorite(&mut self, kind: &str, id: &str, label: &str) {
-        let (set, plural, supported) = match kind {
-            "album" => (&mut self.favorite_albums, "albums", self.favorite_ids),
-            "artist" => (&mut self.favorite_artists, "artists", self.favorite_ids),
-            "mix" => (&mut self.favorite_mixes, "mixes", self.favorite_ids && self.favorite_mix_ids),
+    /// Makes an album, artist or mix of a service a favorite, or
+    /// not.  `kind`: `album`, `artist` or `mix`.
+    fn toggle_favorite(&mut self, service: Service, kind: &str, id: &str, label: &str) {
+        let shelf = &mut self.shelves[service as usize];
+        let supported = shelf.ids && (kind != "mix" || shelf.mix_ids);
+        let (set, plural) = match kind {
+            "album" => (&mut shelf.albums, "albums"),
+            "artist" => (&mut shelf.artists, "artists"),
+            "mix" if service == Service::Tidal => (&mut shelf.mixes, "mixes"),
             _ => {
-                self.say("Only albums, artists and mixes of Tidal can be favorites", true);
+                self.say(only_these(service), true);
                 return;
             }
         };
         let Some(set) = set else {
+            let name = service.name();
             let why = if supported {
-                format!("Your favorite {plural} in Tidal are not known yet; try again in a moment")
+                format!("Your favorite {plural} in {name} are not known yet; try again in a moment")
             } else {
-                format!("This MPD can not change your favorite {plural} in Tidal")
+                format!("This MPD can not change your favorite {plural} in {name}")
             };
             self.say(why, true);
             return;
@@ -2273,111 +2348,113 @@ impl App {
         }
         let (action, done) = if add { ("add", "Added") } else { ("delete", "Removed") };
         let to = if add { "to" } else { "from" };
-        self.run(vec![format!("tidalfavorite {action} {kind} {id}")], Some(format!("{done} the {kind} “{label}” {to} your favorites")));
+        let command = format!("{}favorite {action} {kind} {id}", service.command());
+        self.run(vec![command], Some(format!("{done} the {kind} “{label}” {to} your favorites")));
     }
 
-    /// Makes a directory of Tidal (an album, artist or mix) a
+    /// Makes a directory of a service (an album, artist or mix) a
     /// favorite, or not.  MPD is asked what it is, unless that is
     /// known already.  `page`: it is the list on the screen.
-    fn favorite_dir(&mut self, path: &str, label: &str, page: bool) {
+    fn favorite_dir(&mut self, service: Service, path: &str, label: &str, page: bool) {
         match self.resolved.get(path).cloned() {
-            Some((kind, id)) => self.toggle_favorite(&kind, &id, label),
+            Some((kind, id)) => self.toggle_favorite(service, &kind, &id, label),
             None => {
-                if !self.resolve_wanted.iter().any(|(p, ..)| p == path) {
-                    self.resolve_wanted.push_back((path.to_owned(), label.to_owned(), page));
+                if !self.resolve_wanted.iter().any(|(_, p, ..)| p == path) {
+                    self.resolve_wanted.push_back((service, path.to_owned(), label.to_owned(), page));
                 }
+            }
+        }
+    }
+
+    /// The selected song (or the one which is playing), if it is from
+    /// a streaming service.
+    fn service_song(&mut self) -> Option<(Service, Song)> {
+        let song = self.song_or_playing()?;
+        match Service::of_uri(&song.uri) {
+            Some(service) => Some((service, song)),
+            None => {
+                self.say("Only what is from Tidal or Qobuz can be a favorite", true);
+                None
             }
         }
     }
 
     /// The album of the selected song becomes a favorite, or not.
     fn favorite_album_of_song(&mut self) {
-        let Some(song) = self.tidal_song() else {
+        let Some((service, song)) = self.service_song() else {
             return;
         };
-        if song.album_id.is_empty() {
-            self.say("MPD does not tell which album of Tidal this is", true);
+        let id = match service {
+            Service::Tidal => &song.album_id,
+            Service::Qobuz => &song.qobuz_album_id,
+        };
+        if id.is_empty() {
+            self.say(format!("MPD does not tell which album of {} this is", service.name()), true);
         } else {
-            self.toggle_favorite("album", &song.album_id, &song.album);
+            self.toggle_favorite(service, "album", id, &song.album);
         }
     }
 
     /// The album or artist which this list is about (or the album of
     /// the selected song) becomes a favorite, or not.
     fn favorite_page(&mut self) {
-        if self.qobuz_keeps_favorites() {
-            return;
-        }
         let node = self.node().filter(|_| self.tab.browses()).cloned();
         match node {
-            Some(Node::Artist { ref name, .. }) => match self.artist_id(node.as_ref().unwrap()) {
-                Some(id) => self.toggle_favorite("artist", &id, name),
-                None => self.say("Tidal does not know this artist", true),
+            Some(Node::Artist { ref name, .. }) => match self.artist_in_service(node.as_ref().unwrap()) {
+                Some((service, id)) => self.toggle_favorite(service, "artist", &id, name),
+                None => self.say("Neither Tidal nor Qobuz knows this artist", true),
             },
-            Some(Node::Album { album, edition: Edition::Tidal(id), .. }) => self.toggle_favorite("album", &id, &album),
-            // an album, artist or mix of Tidal shown as a directory
-            Some(Node::Dir(path)) if self.in_tidal(&path) && self.favorite_ids => {
+            Some(Node::Album { album, edition: Edition::Tidal(id), .. }) => self.toggle_favorite(Service::Tidal, "album", &id, &album),
+            Some(Node::Album { album, edition: Edition::Qobuz(id), .. }) if !id.is_empty() => {
+                self.toggle_favorite(Service::Qobuz, "album", &id, &album)
+            }
+            // an album, artist or mix of a service shown as a directory
+            Some(Node::Dir(path)) if self.service_of_dir(&path).is_some_and(|s| self.shelf(s).ids) => {
                 let label = path.rsplit('/').next().unwrap_or_default().to_owned();
-                self.favorite_dir(&path, &label, true);
+                let service = self.service_of_dir(&path).unwrap();
+                self.favorite_dir(service, &path, &label, true);
             }
             _ => self.favorite_album_of_song(),
         }
     }
 
-    /// Is this key about something of Qobuz?  Then it says why
-    /// nothing happens: the plugin of MPD shows the favorites of
-    /// Qobuz, but can not change them.
-    fn qobuz_keeps_favorites(&mut self) -> bool {
-        let qobuz = match self.selected().filter(|_| self.tab.browses()) {
-            Some(Entry::Node { node: Node::Album { edition, .. }, .. }) => matches!(edition, Edition::Qobuz(_)),
-            Some(Entry::Node { node: Node::Dir(path), .. }) => self.caps.qobuz.as_ref().is_some_and(|p| path.starts_with(p.as_str())),
-            Some(Entry::Node { .. }) => false,
-            _ => self.song_or_playing().is_some_and(|s| s.source().service() == Some(Service::Qobuz)),
-        };
-        if qobuz {
-            self.say("MPD shows your favorites in Qobuz, but can not change them yet", true);
-        }
-        qobuz
-    }
-
     fn favorite(&mut self) {
-        if self.qobuz_keeps_favorites() {
-            return;
-        }
         // an album or artist in a list
         if self.tab.browses() {
             match self.selected() {
                 Some(Entry::Node { node: Node::Album { album, edition, .. }, .. }) => {
                     match edition {
-                        Edition::Tidal(id) => self.toggle_favorite("album", &id, &album),
-                        _ => self.say("Only albums from Tidal can be favorites", true),
+                        Edition::Tidal(id) => self.toggle_favorite(Service::Tidal, "album", &id, &album),
+                        Edition::Qobuz(id) if !id.is_empty() => self.toggle_favorite(Service::Qobuz, "album", &id, &album),
+                        _ => self.say("Only albums from Tidal or Qobuz can be favorites", true),
                     }
                     return;
                 }
                 Some(Entry::Node { node: node @ Node::Artist { .. }, label, .. }) => {
-                    match self.artist_id(&node) {
-                        Some(id) => self.toggle_favorite("artist", &id, &label),
-                        None => self.say("Open this artist first: Tidal may know more than one with this name", true),
+                    match self.artist_in_service(&node) {
+                        Some((service, id)) => self.toggle_favorite(service, "artist", &id, &label),
+                        None => self.say("Open this artist first: there may be more than one with this name", true),
                     }
                     return;
                 }
-                Some(Entry::Node { node: Node::Dir(path), label, .. }) if self.in_tidal(&path) => {
-                    self.favorite_dir(&path, &label, false);
+                Some(Entry::Node { node: Node::Dir(path), label, .. }) if self.service_of_dir(&path).is_some() => {
+                    let service = self.service_of_dir(&path).unwrap();
+                    self.favorite_dir(service, &path, &label, false);
                     return;
                 }
                 _ => {}
             }
         }
 
-        let Some(song) = self.tidal_song() else {
+        let Some((service, song)) = self.service_song() else {
             return;
         };
-        let Some(favorites) = &self.favorites else {
-            self.say("This MPD has no Tidal favorites", true);
+        let Some(favorites) = &self.shelf(service).tracks else {
+            self.say(format!("This MPD can not change your favorite songs in {}", service.name()), true);
             return;
         };
 
-        let name = quote(FAVORITES);
+        let name = quote(service.favorites());
         let title = song.title().to_owned();
         match favorites.iter().position(|u| *u == song.uri) {
             Some(index) => self.run(
