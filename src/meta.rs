@@ -25,6 +25,10 @@ pub struct AlbumInfo {
     pub review: Vec<String>,
     /// Who tells all this, e.g. `Qobuz`.
     pub source: String,
+    /// The label, and what Qobuz calls it, if MPD tells.
+    pub label: Option<(String, String)>,
+    /// The addresses of the booklets (PDF files).
+    pub booklets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]

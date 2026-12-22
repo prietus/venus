@@ -46,7 +46,9 @@ with none `5` is Playlists; with both, Server is reached with `Tab`.
   biography and similar artists, and from Qobuz the label, awards and
   booklet too; where they have no biography, MusicBrainz and Wikipedia
   are asked as well.  These are asked only while the tab is open, like
-  the lyrics.
+  the lyrics.  There, `E` shows the other albums of the label (Qobuz),
+  `B` opens the booklet and `C` the cover in its full size, both with
+  the viewer of the desktop.
 - **Stats** (`T`): how long and how much was listened to, by day,
   week, month or year and by the hours of the week; the artists,
   albums, songs and genres with the most time; the decades the music
@@ -192,7 +194,8 @@ here:
 - Without the commands `tidalinfo` and `qobuzinfo`, Info asks
   MusicBrainz and Wikipedia about the music of Tidal and Qobuz as
   well, by the names of album and artist, and Lyrics asks lrclib.net
-  only.
+  only.  The albums of a label need the line `QOBUZ_LABELID` of
+  `qobuzinfo` and the directory `Label/ID` of the Qobuz plugin.
 - Tidal's reviews and biographies are in English, Qobuz's in the
   language of the account.
 - What was played: MPD forgets it.  The MPD with Tidal and Qobuz writes

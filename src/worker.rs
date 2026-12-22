@@ -73,6 +73,9 @@ pub struct Favorites {
 pub enum Job {
     List { node: Node, caps: Caps },
     Cover { key: String, uri: String },
+    /// The cover of this song as MPD has it, written into a file
+    /// with this name for a viewer.
+    Picture { uri: String, name: String },
     Favorites,
     /// What is this directory in Tidal?  `page`: it is the list on
     /// the screen, not a row of it.
@@ -103,6 +106,8 @@ pub enum Ctl {
 pub enum Event {
     Listing { worker: Option<usize>, node: Node, result: Result<Vec<Entry>, String> },
     Cover { worker: usize, key: String, image: Option<Arc<DynamicImage>> },
+    /// The answer to [`Job::Picture`]: the path of the file.
+    Picture { worker: usize, result: Result<String, String> },
     /// The favorites in each service.
     Favorites { worker: usize, lists: Vec<(Service, Favorites)> },
     /// The answer to [`Job::Resolve`]: the kind (`album`, `artist`,
@@ -496,6 +501,14 @@ pub async fn browse(id: usize, target: Target, mut jobs: UnboundedReceiver<Job>,
             Job::Cover { key, uri } => {
                 let image = cover(&mut link, &uri).await;
                 Event::Cover { worker: id, key, image }
+            }
+            Job::Picture { uri, name } => {
+                let result = match with!(link, |c| c.picture(&uri).await) {
+                    Ok(Some(data)) => crate::open::keep(&name, &data),
+                    Ok(None) => Err("This song has no cover".to_owned()),
+                    Err(e) => Err(e.to_string()),
+                };
+                Event::Picture { worker: id, result }
             }
             Job::Favorites => {
                 let mut lists = Vec::new();

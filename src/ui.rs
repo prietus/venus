@@ -1306,7 +1306,7 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
                 let hints: &[(&str, &str)] = match app.tab {
                     Tab::Queue => &[("↵", "play"), ("d", "remove"), ("J K", "move"), ("S", "save"), ("i", "info"), ("L", "lyrics"), ("v", "meter"), ("/", "search"), ("?", "help")],
                     Tab::Lyrics => &[("L", "back"), ("space", "pause"), ("n b", "next, previous"), ("v", "meter"), ("i", "info"), ("?", "help")],
-                    Tab::Info => &[("j k", "scroll"), ("A", "album"), ("e", "artist"), ("r", "radio"), ("esc", "what is playing"), ("?", "help")],
+                    Tab::Info => &[("j k", "scroll"), ("A", "album"), ("e", "artist"), ("E", "label"), ("B", "booklet"), ("C", "cover"), ("esc", "what is playing"), ("?", "help")],
                     Tab::Server => &[("j k", "move"), ("↵ ← →", "change"), ("u", "update"), ("?", "help")],
                     Tab::Stats => &[("← →", "page"), ("[ ]", "the time it is about"), ("j k", "scroll"), ("T", "back"), ("?", "help")],
                     Tab::Search => &[("/", "search"), ("ctrl-f", "by fields"), ("m", "where"), ("↵", "open / play"), ("a", "add"), ("o", "play all"), ("e", "artist"), ("?", "help")],
@@ -1348,6 +1348,7 @@ fn help(f: &mut Frame, app: &App) {
         ("ctrl-f", "search by artist, album, title, year…"),
         ("L", "lyrics of what is playing, and back"),
         ("i", "about this song, its album and artist"),
+        ("E B C", "there: its label, booklet, whole cover"),
         ("T", "what was played, and how much of what"),
         ("", ""),
         ("space", "pause"),

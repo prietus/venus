@@ -348,6 +348,9 @@ pub struct App {
     /// What to ask Tidal or Qobuz for the Info and Lyrics tabs: the
     /// kind, the id, and the key and the song of the lookup.
     info_wanted: VecDeque<(Service, Kind, String, String, Song)>,
+    /// A cover to show in its full size: the song, and a name for
+    /// the file.
+    picture_wanted: Option<(String, String)>,
     /// Whom the lookups of the Info tab are asking, by their slot.
     info_asking: HashMap<String, &'static str>,
     /// For what could not be looked up: how often in a row, and when
@@ -457,6 +460,7 @@ impl App {
             artist_info: HashMap::new(),
             track_info: HashMap::new(),
             info_wanted: VecDeque::new(),
+            picture_wanted: None,
             info_asking: HashMap::new(),
             info_retry: HashMap::new(),
             pinned: None,
@@ -868,6 +872,9 @@ impl App {
         if let Some((service, uri, label, page)) = self.resolve_wanted.pop_front() {
             return Some(Job::Resolve { service, uri, label, page });
         }
+        if let Some((uri, name)) = self.picture_wanted.take() {
+            return Some(Job::Picture { uri, name });
+        }
         if let Some((service, kind, id, key, song)) = self.info_wanted.pop_front() {
             return Some(Job::Info { service, kind, id, key, song: Box::new(song) });
         }
@@ -1243,6 +1250,14 @@ impl App {
                         self.say(format!("This MPD does not tell what this directory is in {}", service.name()), true);
                     }
                     Err(message) if message.contains("Not an album") => self.say(only_these(service), true),
+                    Err(message) => self.say(message, true),
+                }
+            }
+
+            Event::Picture { worker, result } => {
+                self.workers[worker].busy = false;
+                match result.and_then(|path| crate::open::show(&path)) {
+                    Ok(()) => self.say("Opened the cover", false),
                     Err(message) => self.say(message, true),
                 }
             }
@@ -1809,7 +1824,64 @@ impl App {
                 self.pinned = None;
                 self.info_scroll = 0;
             }
+            KeyCode::Char('E') => self.open_label(),
+            KeyCode::Char('B') => self.open_booklet(),
+            KeyCode::Char('C') => self.open_cover(),
             _ => {}
+        }
+    }
+
+    /// What is known about the album which Info is about.
+    fn subject_album(&mut self) -> Option<Arc<AlbumInfo>> {
+        let found = self.subject().and_then(|s| s.album_key()).map(|key| self.album_info(&key));
+        match found {
+            Some(Found::Ready(info)) => Some(info),
+            Some(Found::Loading) => {
+                self.say("Still asking about this album; try again in a moment", true);
+                None
+            }
+            _ => {
+                self.say("Nothing is known about this album", true);
+                None
+            }
+        }
+    }
+
+    /// Shows the albums of the label of this album.
+    fn open_label(&mut self) {
+        let Some(info) = self.subject_album() else {
+            return;
+        };
+        match (&info.label, self.caps.prefix(Service::Qobuz)) {
+            (Some((name, id)), Some(prefix)) => {
+                let node = Node::Dir(format!("{prefix}Label/{id}"));
+                self.open(node, format!("Label: {name}"));
+            }
+            (None, _) if self.subject().is_some_and(|s| Service::of_uri(&s.song.uri) != Some(Service::Qobuz)) => {
+                self.say("Only Qobuz shows the albums of a label", true)
+            }
+            _ => self.say("This MPD does not tell which label of Qobuz this is", true),
+        }
+    }
+
+    /// Shows the booklet of this album with the program which the
+    /// desktop has for it.
+    fn open_booklet(&mut self) {
+        let Some(info) = self.subject_album() else {
+            return;
+        };
+        match info.booklets.first().map(|url| crate::open::show(url)) {
+            Some(Ok(())) => self.say("Opened the booklet", false),
+            Some(Err(message)) => self.say(message, true),
+            None => self.say("This album has no booklet", true),
+        }
+    }
+
+    /// Shows the cover of this song in its full size, in the same way.
+    fn open_cover(&mut self) {
+        if let Some(song) = self.subject().map(|s| s.song) {
+            let name = if song.album.is_empty() { song.title().to_owned() } else { format!("{} – {}", song.main_artist(), song.album) };
+            self.picture_wanted = Some((song.uri, name));
         }
     }
 

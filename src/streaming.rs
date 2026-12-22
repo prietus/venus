@@ -119,6 +119,12 @@ pub fn album(service: Service, pairs: &[(String, String)]) -> AlbumInfo {
 
     info.review = all(pairs, "description").map(str::to_owned).collect();
     info.source = credit(one(pairs, "source"), service);
+    let label_id = one(pairs, "QOBUZ_LABELID");
+    if service == Service::Qobuz && !label_id.is_empty() && label_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        info.label = Some((one(pairs, "label").to_owned(), label_id.to_owned()));
+    }
+    // only what a viewer can be given without a second thought
+    info.booklets = all(pairs, "booklet").filter(|url| url.starts_with("https://")).map(str::to_owned).collect();
     info
 }
 
@@ -230,6 +236,21 @@ mod tests {
         assert_eq!(info.review, ["The first paragraph.", "The second one."]);
         assert_eq!(info.source, "Qobuz");
         assert!(info.credits.is_empty());
+        // an MPD which does not tell the id of the label
+        assert_eq!(info.label, None);
+        assert_eq!(info.booklets, ["https://static.qobuz.com/goodies/06/000071160.pdf"]);
+
+        let labelled = album(Service::Qobuz, &pairs(&[
+            "label: Columbia",
+            "QOBUZ_LABELID: 4592",
+            "booklet: file:///etc/passwd",
+            "booklet: https://static.qobuz.com/goodies/28/000129082.pdf",
+        ]));
+        assert_eq!(labelled.label, Some(("Columbia".to_owned(), "4592".to_owned())));
+        // only addresses of the web are given to a viewer
+        assert_eq!(labelled.booklets, ["https://static.qobuz.com/goodies/28/000129082.pdf"]);
+        assert_eq!(album(Service::Qobuz, &pairs(&["label: X", "QOBUZ_LABELID: ../Albums"])).label, None);
+        assert_eq!(album(Service::Tidal, &pairs(&["label: X", "QOBUZ_LABELID: 1"])).label, None);
 
         let boxed = album(Service::Qobuz, &pairs(&["type: boxset", "tracks: 38", "discs: 5", "duration: 19975"]));
         assert_eq!(fact(&boxed.facts, "Size"), "38 tracks on 5 discs · 5:32:55");

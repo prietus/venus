@@ -13,6 +13,7 @@ mod stats;
 mod model;
 mod mpd;
 mod mpris;
+mod open;
 mod streaming;
 mod ui;
 mod vu;
