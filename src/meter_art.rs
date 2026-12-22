@@ -42,13 +42,29 @@ const ACCENT: Paint = Paint(110, 166, 245, 1.0);
 const RED: Paint = Paint(240, 100, 118, 1.0);
 const GREEN: Paint = Paint(126, 206, 128, 1.0);
 const AMBER: Paint = Paint(232, 184, 96, 1.0);
-/// The face of a dial, dark whatever the terminal looks like.
-const FACE: Paint = Paint(20, 24, 34, 0.9);
-/// On the face of a dial.
-const NEEDLE: Paint = Paint(236, 240, 247, 1.0);
-const SCALE: Paint = Paint(170, 178, 194, 0.85);
 /// On the background of the terminal, light or dark.
 const FAINT: Paint = Paint(132, 140, 156, 0.9);
+
+/// What a dial with needles is drawn with.  It has no face of its own:
+/// the terminal shows through, so the colours are chosen for a dark or
+/// for a light one.
+struct Ink {
+    needle: Paint,
+    /// The needle of the right channel, where the two share a dial.
+    other: Paint,
+    scale: Paint,
+    red: Paint,
+}
+
+impl Ink {
+    fn on(light: bool) -> Ink {
+        if light {
+            Ink { needle: Paint(30, 34, 44, 1.0), other: Paint(28, 104, 208, 1.0), scale: Paint(84, 92, 108, 0.9), red: Paint(208, 52, 74, 1.0) }
+        } else {
+            Ink { needle: Paint(236, 240, 247, 1.0), other: ACCENT, scale: Paint(170, 178, 194, 0.85), red: RED }
+        }
+    }
+}
 
 pub struct MeterArt {
     /// The id of the image in kitty.
@@ -264,9 +280,10 @@ pub fn draw(f: &mut Frame, area: Rect, meter: &Meter, kind: Kind, art: &mut Mete
             let (mut p, cw, ch) = art.canvas(cols, area.height);
             let u = unit(ch);
             let (wide, tall) = (each as f32 * cw, p.h as f32);
+            let ink = Ink::on(art.light());
             for (ch_index, name) in ["L", "R"].into_iter().enumerate() {
                 let x = ch_index as f32 * (each + gap) as f32 * cw;
-                dial(&mut p, (x, wide, tall), u, meter.needles[ch_index], name, meter.vu.peak[ch_index] >= -1.0);
+                dial(&mut p, (x, wide, tall), u, meter.needles[ch_index], name, meter.vu.peak[ch_index] >= -1.0, &ink);
             }
             art.show(f, rect, p)
         }
@@ -278,7 +295,7 @@ pub fn draw(f: &mut Frame, area: Rect, meter: &Meter, kind: Kind, art: &mut Mete
             let rows = ((72.0 * c / ch).ceil() as u16).clamp(1, area.height);
             let rect = Rect::new(area.x + (area.width - cols) / 2, area.bottom() - rows, cols, rows);
             let (mut p, _, _) = art.canvas(cols, rows);
-            crossed(&mut p, meter);
+            crossed(&mut p, meter, &Ink::on(art.light()));
             art.show(f, rect, p)
         }
 
@@ -336,9 +353,8 @@ fn unit(cell_height: f32) -> f32 {
 /// One dial; `place` is its left edge, its width and its height.  The
 /// needle pivots below the bottom edge, so only its upper part shows,
 /// as on the face of a real meter.
-fn dial(p: &mut Pixmap, place: (f32, f32, f32), u: f32, needle: f32, name: &str, hot: bool) {
+fn dial(p: &mut Pixmap, place: (f32, f32, f32), u: f32, needle: f32, name: &str, hot: bool, ink: &Ink) {
     let (x, w, h) = place;
-    p.round_rect(x, 0.0, w, h, 7.0 * u, FACE);
 
     let cx = x + w / 2.0;
     let label = (h * 0.105).clamp(6.5 * u, 11.0 * u);
@@ -356,24 +372,24 @@ fn dial(p: &mut Pixmap, place: (f32, f32, f32), u: f32, needle: f32, name: &str,
 
     // the scale: thin up to 0 VU, a thick red band from there to +3
     let zero = vu::deflection(0.0);
-    p.stroke(&arc(pivot, radius, angle(0.0), angle(zero)), 1.3 * u, SCALE);
-    p.stroke(&arc(pivot, radius - 1.3 * u, angle(zero), angle(1.0)), 3.6 * u, RED);
+    p.stroke(&arc(pivot, radius, angle(0.0), angle(zero)), 1.3 * u, ink.scale);
+    p.stroke(&arc(pivot, radius - 1.3 * u, angle(zero), angle(1.0)), 3.6 * u, ink.red);
     for (mark, len) in VU_MARKS.iter().map(|(mark, _)| (*mark, tick)).chain(VU_MINOR_MARKS.iter().map(|mark| (*mark, tick * 0.5))) {
         let frac = vu::deflection(mark);
-        p.line(at(frac, radius), at(frac, radius + len), 1.3 * u, if mark >= 0.0 { RED } else { SCALE });
+        p.line(at(frac, radius), at(frac, radius + len), 1.3 * u, if mark >= 0.0 { ink.red } else { ink.scale });
     }
     for (mark, text) in VU_MARKS {
-        p.text(at(vu::deflection(mark), radius + tick + label * 0.95), label, text, if mark >= 0.0 { RED } else { SCALE });
+        p.text(at(vu::deflection(mark), radius + tick + label * 0.95), label, text, if mark >= 0.0 { ink.red } else { ink.scale });
     }
 
-    p.text((cx, h * 0.68), label * 1.05, "VU", SCALE.alpha(0.8));
-    p.text((x + 10.0 * u, h - 9.0 * u), label * 0.95, name, SCALE);
+    p.text((cx, h * 0.68), label * 1.05, "VU", ink.scale.alpha(0.8));
+    p.text((x + 10.0 * u, h - 9.0 * u), label * 0.95, name, ink.scale);
     // the peak lamp lights when a sample gets within 1 dB of full scale
-    p.disc((x + w - 10.0 * u, h - 9.0 * u), 2.8 * u, if hot { RED } else { SCALE.alpha(0.35) });
+    p.disc((x + w - 10.0 * u, h - 9.0 * u), 2.8 * u, if hot { ink.red } else { ink.scale.alpha(0.35) });
 
     // the needle: from the pivot to a little past the scale
     let frac = needle.clamp(-0.04, 1.04);
-    p.line(at(frac, 0.0), at(frac, radius + tick * 0.7), 1.7 * u, NEEDLE);
+    p.line(at(frac, 0.0), at(frac, radius + tick * 0.7), 1.7 * u, ink.needle);
 }
 
 // ---- one dial where the two needles cross --------------------------------
@@ -382,10 +398,9 @@ fn dial(p: &mut Pixmap, place: (f32, f32, f32), u: f32, needle: f32, name: &str,
 /// left, where its scale is, the one of the right the other way round,
 /// and both stand up as it gets louder, so where they cross goes up
 /// with the music.
-fn crossed(p: &mut Pixmap, meter: &Meter) {
+fn crossed(p: &mut Pixmap, meter: &Meter, ink: &Ink) {
     let (w, h) = (p.w as f32, p.h as f32);
     let c = (h / 72.0).min(w / 168.0);
-    p.round_rect(0.0, 0.0, w, h, 7.0 * c, FACE);
 
     let cx = w / 2.0;
     // where the needles turn: under the dial, each to one side of the middle
@@ -397,12 +412,12 @@ fn crossed(p: &mut Pixmap, meter: &Meter) {
 
     let zero = vu::deflection(0.0);
     for side in [-1.0f32, 1.0] {
-        p.stroke(&run(side, radius, 0.0, zero), 0.9 * c, SCALE);
-        p.stroke(&run(side, radius + 0.8 * c, zero, 1.0), 2.4 * c, RED);
+        p.stroke(&run(side, radius, 0.0, zero), 0.9 * c, ink.scale);
+        p.stroke(&run(side, radius + 0.8 * c, zero, 1.0), 2.4 * c, ink.red);
         for (mark, text) in CROSSED_MARKS {
             let at = vu::deflection(mark);
             let len = if text.is_empty() { 2.4 * c } else { 4.2 * c };
-            let paint = if mark >= 0.0 { RED } else { SCALE };
+            let paint = if mark >= 0.0 { ink.red } else { ink.scale };
             p.line(point(side, radius, at), point(side, radius + len, at), 0.9 * c, paint);
             if !text.is_empty() {
                 p.text(point(side, radius + len + 5.0 * c, at), 6.4 * c, text, paint);
@@ -410,15 +425,15 @@ fn crossed(p: &mut Pixmap, meter: &Meter) {
         }
     }
 
-    p.text((cx, 11.0 * c), 6.6 * c, "VU", SCALE.alpha(0.8));
-    let lamp = |ch: usize| if meter.vu.peak[ch] >= -1.0 { RED } else { SCALE.alpha(0.35) };
-    p.text((8.0 * c, h - 7.0 * c), 6.2 * c, "L", SCALE);
+    p.text((cx, 11.0 * c), 6.6 * c, "VU", ink.scale.alpha(0.8));
+    let lamp = |ch: usize| if meter.vu.peak[ch] >= -1.0 { ink.red } else { ink.scale.alpha(0.35) };
+    p.text((8.0 * c, h - 7.0 * c), 6.2 * c, "L", ink.scale);
     p.disc((16.0 * c, h - 7.0 * c), 1.9 * c, lamp(0));
-    p.text((w - 8.0 * c, h - 7.0 * c), 6.2 * c, "R", ACCENT);
+    p.text((w - 8.0 * c, h - 7.0 * c), 6.2 * c, "R", ink.other);
     p.disc((w - 16.0 * c, h - 7.0 * c), 1.9 * c, lamp(1));
 
     // the one of the right in the colour of the accent, to tell them apart
-    for (ch, side, paint) in [(1, 1.0f32, ACCENT), (0, -1.0, NEEDLE)] {
+    for (ch, side, paint) in [(1, 1.0f32, ink.other), (0, -1.0, ink.needle)] {
         let at = meter.needles[ch].clamp(0.0, 1.04);
         p.line(point(side, 0.0, at), point(side, radius + 2.0 * c, at), 1.2 * c, paint);
     }
@@ -638,8 +653,8 @@ mod tests {
         for (w, h) in [(1, 1), (7, 3), (40, 400), (900, 40), (640, 200)] {
             let u = unit(h as f32 / 8.0);
             let mut p = Pixmap::new(w, h);
-            dial(&mut p, (0.0, w as f32, h as f32), u, 0.5, "L", true);
-            crossed(&mut p, &meter);
+            dial(&mut p, (0.0, w as f32, h as f32), u, 0.5, "L", true, &Ink::on(false));
+            crossed(&mut p, &meter, &Ink::on(true));
             history(&mut p, &meter, 5.0, u);
             spectrum(&mut p, &meter, false, 10.0, u);
             spectrum(&mut p, &meter, true, 10.0, u);
@@ -676,29 +691,41 @@ mod tests {
             let (cw, ch) = (10.0 * scale, 20.0 * scale);
             let u = unit(ch);
             let (w, h) = ((60.0 * cw) as usize, (8.0 * ch) as usize);
+            const GROUNDS: [(&str, [u8; 3]); 2] = [("dark", [24, 26, 32]), ("light", [244, 244, 240])];
+            let on = |p: &Pixmap, ground: [u8; 3], file: String| {
+                let mut q = Pixmap::new(p.w, p.h);
+                q.round_rect(0.0, 0.0, p.w as f32, p.h as f32, 0.0, Paint(ground[0], ground[1], ground[2], 1.0));
+                q.paste(p);
+                q.into_image().save(file).unwrap();
+            };
             let save = |name: &str, mut p: Pixmap| {
                 // on a dark and on a light terminal
-                for (shade, ground) in [("dark", [24u8, 26, 32]), ("light", [244, 244, 240])] {
-                    let mut q = Pixmap::new(p.w, p.h);
-                    q.round_rect(0.0, 0.0, p.w as f32, p.h as f32, 0.0, Paint(ground[0], ground[1], ground[2], 1.0));
-                    q.paste(&p);
-                    q.into_image().save(format!("{dir}/{name}-{tag}-{shade}.png")).unwrap();
+                for (shade, ground) in GROUNDS {
+                    on(&p, ground, format!("{dir}/{name}-{tag}-{shade}.png"));
                 }
                 // and as sixel shows it
                 p.flatten([24, 26, 32]);
                 p.into_image().save(format!("{dir}/{name}-{tag}-flat.png")).unwrap();
             };
 
-            let mut p = Pixmap::new((2.0 * 27.0 * cw + 2.0 * cw) as usize, h);
-            for (i, name) in ["L", "R"].into_iter().enumerate() {
-                dial(&mut p, (i as f32 * 29.0 * cw, 27.0 * cw, h as f32), u, meter.needles[i], name, i == 0);
-            }
-            save("needles", p);
-
+            // the dials are drawn for the terminal they are on
             let c = (h as f32 / 72.0).min(w as f32 / 168.0);
-            let mut p = Pixmap::new((168.0 * c) as usize, h);
-            crossed(&mut p, &meter);
-            save("crossed", p);
+            for (shade, ground) in GROUNDS {
+                let ink = Ink::on(shade == "light");
+                let mut p = Pixmap::new((2.0 * 27.0 * cw + 2.0 * cw) as usize, h);
+                for (i, name) in ["L", "R"].into_iter().enumerate() {
+                    dial(&mut p, (i as f32 * 29.0 * cw, 27.0 * cw, h as f32), u, meter.needles[i], name, i == 0, &ink);
+                }
+                on(&p, ground, format!("{dir}/needles-{tag}-{shade}.png"));
+                let mut flat = Pixmap::new(p.w, p.h);
+                flat.paste(&p);
+                flat.flatten(ground);
+                on(&flat, ground, format!("{dir}/needles-{tag}-{shade}-sixel.png"));
+
+                let mut p = Pixmap::new((168.0 * c) as usize, h);
+                crossed(&mut p, &meter, &ink);
+                on(&p, ground, format!("{dir}/crossed-{tag}-{shade}.png"));
+            }
 
             let mut p = Pixmap::new(w, h);
             history(&mut p, &meter, cw / 2.0, u);
