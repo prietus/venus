@@ -219,6 +219,18 @@ impl Pixmap {
     /// Fills from a curve down to `floor`: `tops[i]` is where the
     /// curve is in the pixel column `x0 + i`.
     pub fn area(&mut self, x0: usize, tops: &[f32], floor: f32, paint: Paint) {
+        self.fading_area(x0, tops, (0.0, floor), paint, 1.0);
+    }
+
+    /// The same, growing fainter on the way down: the paint is as it
+    /// is at `ceiling` and has `faded` of its alpha at `floor`.
+    pub fn fading_area(&mut self, x0: usize, tops: &[f32], (ceiling, floor): (f32, f32), paint: Paint, faded: f32) {
+        let shades: Vec<Paint> = (0..self.h)
+            .map(|y| {
+                let down = if floor > ceiling { ((y as f32 + 0.5 - ceiling) / (floor - ceiling)).clamp(0.0, 1.0) } else { 0.0 };
+                paint.alpha(1.0 + (faded - 1.0) * down)
+            })
+            .collect();
         for (i, top) in tops.iter().enumerate() {
             let x = x0 + i;
             if x >= self.w {
@@ -226,10 +238,10 @@ impl Pixmap {
             }
             let first = top.floor().max(0.0) as usize;
             let last = (floor.ceil().max(0.0) as usize).min(self.h);
-            for y in first..last {
+            for (y, shade) in shades.iter().enumerate().take(last).skip(first) {
                 let coverage = (y as f32 + 1.0 - top).clamp(0.0, 1.0) * (floor - y as f32).clamp(0.0, 1.0);
                 if coverage > 0.0 {
-                    self.blend(x, y, paint, coverage);
+                    self.blend(x, y, *shade, coverage);
                 }
             }
         }
@@ -328,6 +340,7 @@ fn glyph(ch: char) -> Vec<Vec<Point>> {
             vec![(0.06, 1.0), (0.06, 0.0), (0.38, 0.0), (0.54, 0.1), (0.56, 0.28), (0.5, 0.44), (0.36, 0.5), (0.06, 0.5)],
             vec![(0.32, 0.5), (0.58, 1.0)],
         ],
+        'k' => vec![vec![(0.08, 0.0), (0.08, 1.0)], vec![(0.5, 0.38), (0.08, 0.74)], vec![(0.24, 0.6), (0.54, 1.0)]],
         '-' => vec![vec![(0.1, 0.55), (0.5, 0.55)]],
         '+' => vec![vec![(0.08, 0.55), (0.52, 0.55)], vec![(0.3, 0.33), (0.3, 0.77)]],
         _ => Vec::new(),

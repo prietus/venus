@@ -172,6 +172,12 @@ impl Need {
 /// Bands of the spectrum.
 pub const BANDS: usize = 28;
 
+/// What the bands are spread over, evenly to the ear: from this
+/// frequency to that one.
+pub const BANDS_HZ: (f32, f32) = (45.0, 16000.0);
+/// The levels of a band at 0 and at 1, in dB.
+pub const BANDS_DB: (f32, f32) = (-54.0, -6.0);
+
 /// Frames of the stereo image shown at once: those of four messages
 /// of mpdvu, so that it leaves a trail.
 const TRAIL: usize = 256;
@@ -352,6 +358,16 @@ fn needle_step(at: f32, target: f32, dt: f32) -> f32 {
     at + (target - at) * (1.0 - (-dt / NEEDLE_TAU_S).exp())
 }
 
+/// How a band of the curve moves in `dt` seconds, as that of hasklets:
+/// up quickly, but not at once (half of the way in a sixtieth of a
+/// second), down evenly (the whole scale in 0.7 s), and the line of
+/// where it was much more slowly.  Takes and returns where it was and
+/// where it is.
+fn curve_step((held, shown): (f32, f32), fresh: f32, dt: f32) -> (f32, f32) {
+    let shown = if fresh > shown { shown + (fresh - shown) * (1.0 - 0.5f32.powf(60.0 * dt)) } else { fresh.max(shown - 1.4 * dt) };
+    (shown.max(held - 0.22 * dt), shown)
+}
+
 /// Messages of mpdvu in a second: what hasklets counts the falls of
 /// its meters in, turned here into time.
 const MESSAGES_PER_S: f32 = 21.5;
@@ -528,8 +544,13 @@ impl Meter {
         if self.bands.len() != bands.len() && !bands.is_empty() {
             self.bands = vec![(0.0, 0.0); bands.len()];
         }
+        let curve = self.kind == Kind::Curve;
         for (i, (held, shown)) in self.bands.iter_mut().enumerate() {
             let fresh = bands.get(i).copied().unwrap_or(0.0);
+            if curve {
+                (*held, *shown) = curve_step((*held, *shown), fresh, dt);
+                continue;
+            }
             *shown = fresh.max(*shown * 0.82f32.powf(messages));
             *held = fresh.max(*held - 0.012 * messages);
             if *shown < 0.004 {
@@ -616,14 +637,14 @@ impl Spectrum {
         // how loud a tone at each frequency is, 0 to 1
         let loud: Vec<f32> = (0..n / 2).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt() * 4.0 / n as f32).collect();
         let hz = RATE / n as f32;
-        let top = 16000f32.min(RATE / 2.0 * 0.95);
-        let edge = |j: usize| 45.0 * (top / 45.0).powf(j as f32 / BANDS as f32);
+        let (low, top) = (BANDS_HZ.0, BANDS_HZ.1.min(RATE / 2.0 * 0.95));
+        let edge = |j: usize| low * (top / low).powf(j as f32 / BANDS as f32);
         (0..BANDS)
             .map(|j| {
                 let lo = ((edge(j) / hz) as usize).max(1).min(n / 2 - 1);
                 let hi = ((edge(j + 1) / hz) as usize).max(lo + 1).min(n / 2);
                 let peak = loud[lo..hi].iter().fold(1e-7f32, |a, b| a.max(*b));
-                ((20.0 * peak.log10() + 54.0) / 48.0).clamp(0.0, 1.0)
+                ((20.0 * peak.log10() - BANDS_DB.0) / (BANDS_DB.1 - BANDS_DB.0)).clamp(0.0, 1.0)
             })
             .collect()
     }
@@ -971,6 +992,24 @@ mod tests {
         }
         assert!(at > 0.98 && at <= 1.0);
         assert!(needle_step(0.0, 1.0, 0.05) < 0.6);
+    }
+
+    #[test]
+    fn the_curve_moves_softly() {
+        // up: most of the way in a frame, but not all of it, however
+        // the frames are spaced
+        let (held, shown) = curve_step((0.0, 0.0), 0.8, 0.05);
+        assert!(shown > 0.6 && shown < 0.8 && held == shown, "{shown}");
+        let in_steps = (0..3).fold((0.0, 0.0), |at, _| curve_step(at, 0.8, 0.05 / 3.0));
+        assert!((in_steps.1 - shown).abs() < 1e-4);
+
+        // down: evenly, and the line of where it was stays behind
+        let (held, shown) = curve_step((0.8, 0.8), 0.0, 0.1);
+        assert!((shown - 0.66).abs() < 1e-4 && (held - 0.778).abs() < 1e-4);
+        let (held, shown) = curve_step((held, shown), 0.6, 0.1);
+        assert!((shown - 0.6).abs() < 1e-4 && held > shown);
+        // and it ends at rest
+        assert_eq!((0..200).fold((0.8, 0.8), |at, _| curve_step(at, 0.0, 0.05)), (0.0, 0.0));
     }
 
     #[test]

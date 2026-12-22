@@ -454,29 +454,102 @@ fn spectrum(f: &mut Frame, area: Rect, meter: &Meter, mirrored: bool) {
     show(f, x, area.y + (area.height - rows.len() as u16) / 2, rows);
 }
 
-/// The spectrum as a curve through the bands, filled under it, and a
-/// thin line where it was a moment ago.
+// ---- the spectrum as a curve ---------------------------------------------
+
+/// The frequencies which the curve has a line and a number for.
+pub(crate) const CURVE_HZ: [(f32, &str); 8] =
+    [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1000.0, "1k"), (2000.0, "2k"), (5000.0, "5k"), (10000.0, "10k")];
+/// And the levels, in dB.
+pub(crate) const CURVE_DB: [f32; 4] = [-12.0, -24.0, -36.0, -48.0];
+/// The bands (of [`vu::BANDS`]) which carry a node on the curve, like
+/// those of a parametric equaliser: bass, low mids, mids, presence
+/// and treble.
+const NODES: [usize; 5] = [2, 8, 14, 20, 25];
+
+/// Where a frequency is across the curve, 0 to 1.
+pub(crate) fn across(hz: f32) -> f32 {
+    (hz / vu::BANDS_HZ.0).ln() / (vu::BANDS_HZ.1 / vu::BANDS_HZ.0).ln()
+}
+
+/// Where a level in dB is up the curve, 0 to 1.
+pub(crate) fn up(db: f32) -> f32 {
+    (db - vu::BANDS_DB.0) / (vu::BANDS_DB.1 - vu::BANDS_DB.0)
+}
+
+/// The nodes of the curve: where each one is across it, and its band.
+pub(crate) fn nodes(bands: usize) -> impl Iterator<Item = (f32, usize)> {
+    NODES.into_iter().filter(move |_| bands > 0).map(move |node| {
+        let band = (node * bands / vu::BANDS).min(bands - 1);
+        ((band as f32 + 0.5) / bands as f32, band)
+    })
+}
+
+/// A line which bends through the values (0 to 1, each one in the
+/// middle of its share of the width): where it is in each of these
+/// columns.  It stays between 0 and 1 without a kink: what bends it
+/// is held there, not the line.
+pub(crate) fn bend(values: &[f32], columns: usize) -> Vec<f32> {
+    let n = values.len() as isize;
+    if n == 0 {
+        return vec![0.0; columns];
+    }
+    // the points: one for each value, and one more at each edge
+    let point = |k: isize| values[(k - 1).clamp(0, n - 1) as usize].clamp(0.0, 1.0);
+    let place = |k: isize| (k as f32 - 0.5).clamp(0.0, n as f32);
+    (0..columns)
+        .map(|column| {
+            let x = (column as f32 + 0.5) / columns as f32 * n as f32;
+            let k = ((x + 0.5).floor() as isize).clamp(0, n);
+            let t = ((x - place(k)) / (place(k + 1) - place(k))).clamp(0.0, 1.0);
+            let (a, b, c, d) = (point(k - 1), point(k), point(k + 1), point(k + 2));
+            let (pull, push) = ((b + (c - a) / 6.0).clamp(0.0, 1.0), (c - (d - b) / 6.0).clamp(0.0, 1.0));
+            let s = 1.0 - t;
+            s * s * s * b + 3.0 * s * s * t * pull + 3.0 * s * t * t * push + t * t * t * c
+        })
+        .collect()
+}
+
+/// The spectrum as the curve of an equaliser: a line through the
+/// bands, filled under it, a thin line where it was a moment ago, and
+/// nodes which ride on it.  Where there is room, the frequencies under
+/// it and the decibels at its left.
 fn curve(f: &mut Frame, area: Rect, meter: &Meter) {
     let bands = bands(meter);
-    let mut canvas = Canvas::new(area.width as usize, area.height as usize);
+    let (w, h) = (area.width as usize, area.height as usize);
+    let labelled = h >= 5 && w >= 50;
+    let (left, bottom) = if labelled { (4, 1) } else { (0, 0) };
+    let (pw, ph) = (w - left, h - bottom);
+    let mut canvas = Canvas::new(pw, ph);
     let (dw, dh) = canvas.size();
 
-    // a line which bends through the points, never under the floor
+    // never under the floor: a meter at rest is a line there
     let through = |pick: fn(&(f32, f32)) -> f32| -> Vec<f32> {
-        let value = |i: isize| lift(pick(&bands[i.clamp(0, bands.len() as isize - 1) as usize]));
-        (0..dw as usize)
-            .map(|x| {
-                let place = x as f32 / (dw - 1.0) * (bands.len() - 1) as f32;
-                let (i, t) = (place.floor() as isize, place.fract());
-                let (a, b, c, d) = (value(i - 1), value(i), value(i + 1), value(i + 2));
-                let bent = 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t);
-                bent.clamp(1.0 / dh, 1.0)
-            })
-            .collect()
+        let values: Vec<f32> = bands.iter().map(pick).collect();
+        bend(&values, dw as usize).into_iter().map(|v| v.max(1.0 / dh)).collect()
     };
     canvas.trace(0, &through(|band| band.0), Ink::Dim, None);
     canvas.trace(0, &through(|band| band.1), Ink::Accent, Some(Ink::Soft));
-    show(f, area.x, area.y, canvas.rows());
+    let mut rows = canvas.rows();
+    for (x, band) in nodes(bands.len()) {
+        let row = (((1.0 - bands[band].1.clamp(0.0, 1.0)) * (dh - 1.0)) / 4.0) as usize;
+        rows[row.min(ph - 1)][((x * pw as f32) as usize).min(pw - 1)] = ('●', Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+    }
+    show(f, area.x + left as u16, area.y, rows);
+
+    if labelled {
+        for db in CURVE_DB {
+            let row = ((1.0 - up(db)) * ph as f32) as u16;
+            f.render_widget(Line::styled(format!("{db:>3.0}"), dim()), Rect::new(area.x, area.y + row, 3, 1));
+        }
+        let mut names = vec![' '; w];
+        for (hz, name) in CURVE_HZ {
+            let from = (left + (across(hz) * pw as f32) as usize).saturating_sub(name.len() / 2).min(w - name.len());
+            for (i, c) in name.chars().enumerate() {
+                names[from + i] = c;
+            }
+        }
+        f.render_widget(Line::styled(names.into_iter().collect::<String>(), dim()), Rect::new(area.x, area.y + ph as u16, area.width, 1));
+    }
 }
 
 // ---- the stereo image ----------------------------------------------------
@@ -634,5 +707,39 @@ fn segments(f: &mut Frame, area: Rect, meter: &Meter) {
             line.push(Span::styled(format!(" {level:>4.0} dB"), dim()));
         }
         f.render_widget(Line::from(line), Rect::new(x, y + ch as u16, area.width - (x - area.x), 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scales_of_the_curve() {
+        assert!(across(45.0).abs() < 1e-6 && (across(16000.0) - 1.0).abs() < 1e-6);
+        assert!(across(100.0) < across(1000.0) && (across(1000.0) - 0.528).abs() < 0.01);
+        assert_eq!((up(-54.0), up(-30.0), up(-6.0)), (0.0, 0.5, 1.0));
+        // a node for each of its five bands, also with other bands than ours
+        assert_eq!(nodes(vu::BANDS).map(|(_, band)| band).collect::<Vec<_>>(), NODES);
+        assert_eq!(nodes(0).count(), 0);
+        assert!(nodes(3).all(|(x, band)| band < 3 && x > 0.0 && x < 1.0));
+    }
+
+    #[test]
+    fn a_line_which_bends() {
+        // through each value, in the middle of its share of the width
+        let values = [0.0, 1.0, 0.0, 0.0, 0.3, 0.9, 1.0, 0.0];
+        let line = bend(&values, 800);
+        assert_eq!(line.len(), 800);
+        for (i, value) in values.iter().enumerate() {
+            assert!((line[i * 100 + 50] - value).abs() < 0.02, "{i}: {}", line[i * 100 + 50]);
+        }
+        // never out of the meter, however sharp the turn
+        assert!(line.iter().all(|v| (0.0..=1.0).contains(v)));
+        // flat where the values are
+        assert!(bend(&[0.4; 5], 50).iter().all(|v| (v - 0.4).abs() < 1e-5));
+        assert!(bend(&[0.7], 9).iter().all(|v| (v - 0.7).abs() < 1e-5));
+        assert_eq!(bend(&[], 3), [0.0; 3]);
+        assert!(bend(&[0.5, 0.2], 0).is_empty());
     }
 }

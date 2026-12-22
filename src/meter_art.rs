@@ -17,7 +17,7 @@ use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::sixel::Sixel;
 
 use crate::gfx::{Paint, Pixmap, Point, arc};
-use crate::meters::{CROSSED_MARKS, VU_MARKS, VU_MINOR_MARKS, bands, lift};
+use crate::meters::{CROSSED_MARKS, CURVE_DB, CURVE_HZ, VU_MARKS, VU_MINOR_MARKS, across, bands, bend, lift, nodes, up};
 use crate::vu::{self, Kind, Meter};
 
 /// The id of the image of the meter in kitty: always the same one, so
@@ -312,8 +312,11 @@ pub fn draw(f: &mut Frame, area: Rect, meter: &Meter, kind: Kind, art: &mut Mete
         }
 
         Kind::Curve => {
+            // the nodes are a little darker than a dark terminal
+            let [r, g, b] = art.ground;
+            let hole = if art.light() { Paint(255, 255, 255, 1.0) } else { Paint(r / 2, g / 2, b / 2, 1.0) };
             let (mut p, _, ch) = art.canvas(area.width, area.height);
-            curve(&mut p, meter, unit(ch));
+            curve(&mut p, meter, unit(ch), hole);
             art.show(f, area, p)
         }
 
@@ -524,32 +527,76 @@ fn spectrum(p: &mut Pixmap, meter: &Meter, mirrored: bool, cell_width: f32, u: f
     }
 }
 
-/// The spectrum as a curve through the bands, filled under it, and a
-/// thin line where it was a moment ago.
-fn curve(p: &mut Pixmap, meter: &Meter, u: f32) {
+/// The spectrum as the curve of an equaliser, as hasklets draws it: a
+/// line through the bands, filled under it, a thin line where it was a
+/// moment ago, and nodes which ride on it; behind it, where there is
+/// room, the frequencies and the decibels.  `hole`: what the nodes are
+/// filled with.
+fn curve(p: &mut Pixmap, meter: &Meter, u: f32, hole: Paint) {
     let bands = bands(meter);
-    let (w, h) = (p.w, p.h as f32);
-    let floor = h - 1.0 * u;
+    let (w, h) = (p.w as f32, p.h as f32);
+    let text = 7.0 * u;
+    let labelled = h >= 64.0 * u && w >= 240.0 * u;
+    // the numbers are under the nodes which lie on the floor
+    let (left, bottom) = if labelled { (2.22 * text + 5.0 * u, text + 7.5 * u) } else { (0.0, 1.0 * u) };
+    let (x0, top, floor) = (left.ceil() as usize, 2.0 * u, h - bottom);
+    let columns = p.w.saturating_sub(x0);
+    if columns < 2 || floor - top < 2.0 {
+        return;
+    }
+    let (from, wide) = (x0 as f32, columns as f32);
+    let y = |v: f32| floor - v.clamp(0.0, 1.0) * (floor - top);
+    let thin = (0.7 * u).max(1.0);
 
-    // a line which bends through the points, never under the floor
-    let through = |pick: fn(&(f32, f32)) -> f32| -> Vec<f32> {
-        let value = |i: isize| lift(pick(&bands[i.clamp(0, bands.len() as isize - 1) as usize]));
-        (0..w)
-            .map(|x| {
-                let place = x as f32 / (w.max(2) - 1) as f32 * (bands.len() - 1) as f32;
-                let (i, t) = (place.floor() as isize, place.fract());
-                let (a, b, c, d) = (value(i - 1), value(i), value(i + 1), value(i + 2));
-                let bent = 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t + (3.0 * b - a - 3.0 * c + d) * t * t * t);
-                floor - bent.clamp(0.0, 1.0) * (floor - 2.0 * u)
-            })
-            .collect()
+    if labelled {
+        let (grid, name) = (FAINT.alpha(0.24), FAINT.alpha(0.95));
+        for (hz, label) in CURVE_HZ {
+            let x = from + across(hz) * wide;
+            p.line((x, top), (x, floor), thin, grid);
+            p.text((x, floor + 6.0 * u + text / 2.0), text, label, name);
+        }
+        for db in CURVE_DB {
+            let at = y(up(db));
+            // dashes, but for the line in the middle
+            let (dash, step) = if db == -24.0 { (wide, wide) } else { (2.0 * u, 5.0 * u) };
+            let mut x = from;
+            while x < w {
+                p.line((x, at), ((x + dash).min(w), at), thin, grid);
+                x += step;
+            }
+            p.text(((left - 4.0 * u) / 2.0, at), text, &format!("{db:.0}"), name);
+        }
+        // its frame, a side at a time: a line costs what it spans
+        let corners = [(from, top), (w - 1.0, top), (w - 1.0, floor), (from, floor), (from, top)];
+        for side in corners.windows(2) {
+            p.line(side[0], side[1], thin, FAINT.alpha(0.3));
+        }
+    } else {
+        p.line((0.0, floor), (w, floor), thin, FAINT.alpha(0.3));
+    }
+
+    let line = |pick: fn(&(f32, f32)) -> f32| -> Vec<Point> {
+        let values: Vec<f32> = bands.iter().map(pick).collect();
+        bend(&values, columns).into_iter().enumerate().map(|(i, v)| (from + i as f32 + 0.5, y(v))).collect()
     };
-    let line = |tops: &[f32]| -> Vec<Point> { tops.iter().enumerate().map(|(x, y)| (x as f32 + 0.5, *y)).collect() };
+    // a point every few pixels is enough for a line, and much less work
+    let stride = ((1.5 * u) as usize).max(1);
+    let fewer = |points: &[Point]| -> Vec<Point> {
+        points.iter().enumerate().filter(|(i, _)| i % stride == 0 || i + 1 == points.len()).map(|(_, point)| *point).collect()
+    };
+    let now = line(|band| band.1);
+    let tops: Vec<f32> = now.iter().map(|point| point.1).collect();
+    let now = fewer(&now);
+    p.fading_area(x0, &tops, (top, floor), ACCENT.alpha(0.42), 0.08);
+    p.stroke(&fewer(&line(|band| band.0)), 1.0 * u, FAINT.alpha(0.6));
+    p.stroke(&now, 4.6 * u, ACCENT.alpha(0.22));
+    p.stroke(&now, 1.8 * u, ACCENT);
 
-    let now = through(|band| band.1);
-    p.area(0, &now, floor, ACCENT.alpha(0.32));
-    p.stroke(&line(&through(|band| band.0)), 1.1 * u, FAINT);
-    p.stroke(&line(&now), 1.6 * u, ACCENT);
+    for (x, band) in nodes(bands.len()) {
+        let center = (from + x * wide, y(bands[band].1));
+        p.disc(center, 4.2 * u, ACCENT);
+        p.disc(center, 2.7 * u, hole);
+    }
 }
 
 // ---- the stereo image ----------------------------------------------------
@@ -658,7 +705,7 @@ mod tests {
             history(&mut p, &meter, 5.0, u);
             spectrum(&mut p, &meter, false, 10.0, u);
             spectrum(&mut p, &meter, true, 10.0, u);
-            curve(&mut p, &meter, u);
+            curve(&mut p, &meter, u, Paint(12, 13, 16, 1.0));
             scope(&mut p, &meter, u);
             segments(&mut p, &meter, 30, w as f32 / 30.0, h as f32 / 2.0);
             assert_eq!(p.bytes().len(), w * h * 4);
@@ -673,10 +720,21 @@ mod tests {
         let lit = p.bytes().chunks(4).filter(|px| px[3] > 0).count();
         assert!(lit > 600 * 160 / 20, "{lit}");
 
-        // nothing is drawn of a meter at rest but its floor
+        // a meter at rest: the curve lies on the floor, under its scales
+        let accent = |p: &Pixmap, rows: usize| p.bytes().chunks(4).take(600 * rows).filter(|px| px[3] > 0 && px[..3] == [ACCENT.0, ACCENT.1, ACCENT.2]).count();
+        let hole = Paint(12, 13, 16, 1.0);
         let mut still = Pixmap::new(600, 160);
-        curve(&mut still, &Meter::new_still(), 1.0);
-        assert!(still.bytes().chunks(4).take(600 * 100).all(|px| px[3] == 0));
+        curve(&mut still, &Meter::new_still(), 1.0, hole);
+        assert_eq!(accent(&still, 120), 0);
+        assert!(accent(&still, 160) > 600);
+        let mut moving = Pixmap::new(600, 160);
+        curve(&mut moving, &meter, 1.0, hole);
+        assert!(accent(&moving, 120) > 600);
+
+        // and too small for the scales, nothing but the floor
+        let mut small = Pixmap::new(600, 40);
+        curve(&mut small, &Meter::new_still(), 1.0, hole);
+        assert!(small.bytes().chunks(4).take(600 * 30).all(|px| px[3] == 0));
     }
 
     #[test]
@@ -736,9 +794,15 @@ mod tests {
             let mut p = Pixmap::new(w, h);
             spectrum(&mut p, &meter, true, cw, u);
             save("mirror", p);
-            let mut p = Pixmap::new(w, h);
-            curve(&mut p, &meter, u);
-            save("curve", p);
+            for (shade, ground) in GROUNDS {
+                let hole = if shade == "light" { Paint(255, 255, 255, 1.0) } else { Paint(ground[0] / 2, ground[1] / 2, ground[2] / 2, 1.0) };
+                let mut p = Pixmap::new(w, h);
+                curve(&mut p, &meter, u, hole);
+                on(&p, ground, format!("{dir}/curve-{tag}-{shade}.png"));
+                let mut p = Pixmap::new(w, 3 * ch as usize);
+                curve(&mut p, &meter, u, hole);
+                on(&p, ground, format!("{dir}/curve-small-{tag}-{shade}.png"));
+            }
             let mut p = Pixmap::new(h, h);
             scope(&mut p, &meter, u);
             save("scope", p);
