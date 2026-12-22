@@ -32,6 +32,12 @@ impl Pixmap {
         Pixmap { w, h, data: vec![0; w * h * 4], cover: Vec::new() }
     }
 
+    /// From pixels made elsewhere: RGBA, not premultiplied.
+    pub fn from_raw(w: usize, h: usize, mut data: Vec<u8>) -> Pixmap {
+        data.resize(w * h * 4, 0);
+        Pixmap { w, h, data, cover: Vec::new() }
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }

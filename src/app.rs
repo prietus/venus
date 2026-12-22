@@ -371,6 +371,8 @@ pub struct App {
     pub meter: Option<Meter>,
     /// The meter as an image, where the terminal shows images.
     pub art: MeterArt,
+    /// The cover of the main screen, which moves when asked to.
+    pub moving: crate::moves::Moving,
     /// Show the meter in the Queue and Lyrics tabs.
     pub show_vu: bool,
 
@@ -471,6 +473,7 @@ impl App {
             server_wanted: true,
             stats: crate::stats::View::default(),
             charts: Vec::new(),
+            moving: crate::moves::Moving::new(&MeterArt::new(&picker, true), crate::moves::Move::Still),
             art: MeterArt::new(&picker, true),
             meter,
             show_vu: true,
@@ -742,6 +745,11 @@ impl App {
     }
 
     /// Is this cover known to be missing (as opposed to not loaded yet)?
+    /// The picture of a cover, if it has come.
+    pub fn cover_image(&self, key: &str) -> Option<Arc<DynamicImage>> {
+        self.covers.get(key).cloned().flatten()
+    }
+
     pub fn cover_missing(&self, key: &str) -> bool {
         matches!(self.covers.get(key), Some(None))
     }
@@ -1539,6 +1547,11 @@ impl App {
             self.dirty = true;
         }
 
+        // so does a cover which moves, where it is shown
+        if self.moving.on() && matches!(self.tab, Tab::Queue | Tab::Lyrics) && (playing || self.moving.waiting()) {
+            self.dirty = true;
+        }
+
         // needles want to move smoothly, and to fall back after the music
         if self.meter_visible() {
             if let Some(meter) = &mut self.meter {
@@ -1790,6 +1803,8 @@ impl App {
             KeyCode::Char('v') => self.next_meter(true),
             KeyCode::Char('V') => self.next_meter(false),
             KeyCode::Char('M') => self.toggle_meter_art(),
+            KeyCode::Char('X') => self.next_move(true),
+            KeyCode::Char('W') => self.next_move(false),
             KeyCode::Char('P') => self.next_theme(true),
             KeyCode::Char('O') => self.next_theme(false),
             KeyCode::Char('u') if !ctrl => self.update(),
@@ -2572,6 +2587,18 @@ impl App {
     fn next_theme(&mut self, forward: bool) {
         let name = crate::theme::step(forward).name;
         self.say(format!("Theme: {name}   (to start with it: VENUS_THEME={name})"), false);
+    }
+
+    /// The next move of the cover of the main screen, or the one
+    /// before.  It moves while music plays.
+    fn next_move(&mut self, forward: bool) {
+        if !self.moving.possible() {
+            self.say("This terminal shows no images: the cover stays still", true);
+            return;
+        }
+        self.moving.kind = self.moving.kind.step(forward);
+        let name = self.moving.kind.name();
+        self.say(format!("Cover: {name}   (to start with it: VENUS_COVER={name})"), false);
     }
 
     fn toggle_meter_art(&mut self) {

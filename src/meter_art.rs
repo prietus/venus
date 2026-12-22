@@ -198,6 +198,19 @@ impl MeterArt {
         self.show(f, rect, p)
     }
 
+    /// A picture which moves: `paint` draws it on a canvas for these
+    /// cells (and may put another of the same size in its place).
+    /// Also where the meters are drawn with dots.  `false` if this
+    /// terminal shows no images.
+    pub fn moving(&mut self, f: &mut Frame, rect: Rect, paint: impl FnOnce(&mut Pixmap)) -> bool {
+        if !self.available() || rect.width == 0 || rect.height == 0 {
+            return false;
+        }
+        let (mut p, _, _) = self.canvas(rect.width, rect.height);
+        paint(&mut p);
+        self.show(f, rect, p)
+    }
+
     /// Can this terminal show images?
     pub fn available(&self) -> bool {
         self.protocol != ProtocolType::Halfblocks && !self.broken

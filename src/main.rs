@@ -11,6 +11,7 @@ mod meter_art;
 mod meters;
 mod stats;
 mod model;
+mod moves;
 mod mpd;
 mod mpris;
 mod open;
@@ -53,6 +54,9 @@ Options:
   -V, --version         show the version
       --meter NAME      the meter to start with: needles, crossed, history,
                         spectrum, mirror, curve, scope, vu, or off
+      --cover MOVE      how the cover of the main screen moves while music
+                        plays: still (the default), record, spin, flip,
+                        swing, float, heartbeat, wave, shine
       --theme NAME      the colours: terminal (those of the terminal, the
                         default); dark: gruvbox-dark, nord, tokyo-night,
                         catppuccin-mocha; light: gruvbox-light,
@@ -62,9 +66,9 @@ Options:
       --no-mpris        do not be a media player of the desktop (Linux:
                         media keys, playerctl, the desktop's controls)
 
-The environment variables VENUS_PROTOCOL, VENUS_VU, VENUS_METER and
-VENUS_THEME set the defaults of --protocol, --vu, --meter and --theme;
-VENUS_DOTS=1 is --dots and VENUS_MPRIS=0 is --no-mpris.
+The environment variables VENUS_PROTOCOL, VENUS_VU, VENUS_METER,
+VENUS_THEME and VENUS_COVER set the defaults of --protocol, --vu, --meter,
+--theme and --cover; VENUS_DOTS=1 is --dots and VENUS_MPRIS=0 is --no-mpris.
 VENUS_LANG (e.g. es) is the language of the biographies; the default is
 the language of the system.
 
@@ -80,6 +84,8 @@ struct Args {
     dots: bool,
     /// Be a media player of the desktop, where there is such a thing.
     mpris: bool,
+    /// How the cover of the main screen moves.
+    cover: moves::Move,
 }
 
 /// What to ask the terminal, besides whether it shows images: the
@@ -108,6 +114,13 @@ fn parse_meter(name: &str) -> Result<Option<vu::Kind>> {
     }
 }
 
+fn parse_move(name: &str) -> Result<moves::Move> {
+    match moves::Move::parse(name) {
+        Some(kind) => Ok(kind),
+        None => bail!("unknown move '{name}' ({})", moves::Move::names()),
+    }
+}
+
 fn set_theme(name: &str) -> Result<()> {
     if !theme::choose(name) {
         bail!("unknown theme '{name}' ({})", theme::names());
@@ -126,7 +139,7 @@ fn parse_protocol(name: &str) -> Result<ProtocolType> {
 }
 
 fn parse_args() -> Result<Option<Args>> {
-    let mut args = Args { address: None, protocol: None, vu: None, meter: None, dots: false, mpris: true };
+    let mut args = Args { address: None, protocol: None, vu: None, meter: None, dots: false, mpris: true, cover: moves::Move::Still };
     args.mpris = std::env::var("VENUS_MPRIS").map_or(true, |v| v != "0");
     args.dots = std::env::var("VENUS_DOTS").is_ok_and(|v| !v.is_empty() && v != "0");
     if let Ok(name) = std::env::var("VENUS_PROTOCOL") {
@@ -140,6 +153,9 @@ fn parse_args() -> Result<Option<Args>> {
         args.meter = Some(parse_meter(&name)?);
     }
 
+    if let Some(name) = std::env::var("VENUS_COVER").ok().filter(|s| !s.is_empty()) {
+        args.cover = parse_move(&name)?;
+    }
     if let Some(name) = std::env::var("VENUS_THEME").ok().filter(|s| !s.is_empty()) {
         set_theme(&name)?;
     }
@@ -177,6 +193,13 @@ fn parse_args() -> Result<Option<Args>> {
                 args.meter = Some(parse_meter(&name)?);
             }
             _ if arg.starts_with("--meter=") => args.meter = Some(parse_meter(&arg["--meter=".len()..])?),
+            "--cover" => {
+                let Some(name) = it.next() else {
+                    bail!("{arg} needs the name of a move");
+                };
+                args.cover = parse_move(&name)?;
+            }
+            _ if arg.starts_with("--cover=") => args.cover = parse_move(&arg["--cover=".len()..])?,
             "--theme" => {
                 let Some(name) = it.next() else {
                     bail!("{arg} needs the name of a theme");
@@ -239,6 +262,7 @@ async fn run(args: Args) -> Result<()> {
     let desktop = if args.mpris { mpris::start(events_tx.clone()) } else { None };
     let mut app = App::new(target.label(), picker, meter, jobs, ctl_tx, events_tx);
     app.art.on = !args.dots;
+    app.moving.kind = args.cover;
     app.desktop = desktop;
     match args.meter {
         Some(Some(kind)) => {

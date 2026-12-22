@@ -807,7 +807,15 @@ fn playing(f: &mut Frame, area: Rect, app: &mut App) {
 
     let mut y = left.y;
     if let Some((key, _)) = app.playing_cover().filter(|_| song.is_some()) {
-        let used = cover(f, left, app, &key, area.height.saturating_sub(TEXT_ROWS));
+        let rows = area.height.saturating_sub(TEXT_ROWS);
+        // while music plays the cover moves, if it was asked to
+        let moves = app.moving.on() && status.as_ref().is_some_and(|s| s.state == PlayState::Play) && left.width >= 4 && rows >= 2;
+        let moved = moves
+            && app.cover_image(&key).is_some_and(|image| {
+                let (cols, rows) = cover_size(app, left.width, rows);
+                app.moving.draw(f, Rect::new(left.x, left.y, cols, rows), &key, &image)
+            });
+        let used = if moved { cover_size(app, left.width, rows).1 } else { cover(f, left, app, &key, rows) };
         if used > 0 {
             y += used + 1;
         }
@@ -1364,6 +1372,7 @@ fn help(f: &mut Frame, app: &App) {
         ("v  V", "next and previous meter, or none"),
         ("M", "meters with pixels, or with dots"),
         ("P  O", "next and previous theme (colours)"),
+        ("X  W", "next and previous move of the cover"),
         ("", ""),
         ("D", "clear the queue"),
         ("Z", "shuffle the queue"),

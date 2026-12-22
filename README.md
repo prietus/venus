@@ -166,6 +166,23 @@ start with:
 
 A theme needs a terminal with 24-bit colours.
 
+## The cover in motion
+
+Where the terminal shows images, the cover of the main screen can move
+while music plays: `X` goes to the next move and `W` to the one before.
+
+| | |
+|---|---|
+| `record` | round, turning like a record (33⅓ turns in a minute) |
+| `spin`, `flip` | around itself like a coin; `flip` shows its back |
+| `swing`, `float`, `heartbeat` | rocking on its base, up and down, or beating |
+| `wave`, `shine` | rippling like a flag, or a band of light crossing it |
+
+`still` is the cover as it is, and what venus starts with unless
+`--cover MOVE` (or `VENUS_COVER`) says otherwise.  When the music
+pauses the cover stands still.  The moves are those of
+[livefetch](https://github.com/prietus/livefetch).
+
 ## The media keys and the desktop (Linux)
 
 While venus runs on Linux, it is a media player of the desktop
