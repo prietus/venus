@@ -66,7 +66,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    crate::meter_art::next_screen();
     // a theme has a background of its own, and its colour for text
     if let Some(base) = theme::current().base() {
         f.buffer_mut().set_style(area, base);

@@ -282,7 +282,8 @@ async fn run(args: Args) -> Result<()> {
         if app.dirty {
             app.dirty = false;
             // the whole screen at once, where the terminal knows how:
-            // else it may show a picture which is only half there
+            // else it may show the cells of a sixel after they were
+            // erased and before the picture is there, and flicker
             let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
             let drawn = terminal.draw(|f| ui::draw(f, &mut app)).map(|_| ());
             let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
