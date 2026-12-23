@@ -5,6 +5,7 @@
 //! A meter is drawn into a [`Pixmap`] as large as its cells are on the
 //! screen and sent as an image each time it has changed.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
@@ -92,6 +93,14 @@ impl Ink {
     }
 }
 
+/// How many times the screen has been drawn.
+static SCREENS: AtomicU64 = AtomicU64::new(0);
+
+/// Before the screen is drawn.
+pub fn next_screen() {
+    SCREENS.fetch_add(1, Ordering::Relaxed);
+}
+
 pub struct MeterArt {
     /// The id of the image in kitty.
     id: u32,
@@ -116,6 +125,10 @@ pub struct MeterArt {
     place: Rect,
     last: Vec<u8>,
     shown: Option<Protocol>,
+    /// The screen it was drawn on last, and whether what it shows is
+    /// a sixel which does not erase its cells first.
+    screen: u64,
+    bare: bool,
 }
 
 impl MeterArt {
@@ -138,6 +151,8 @@ impl MeterArt {
             place: Rect::default(),
             last: Vec::new(),
             shown: None,
+            screen: 0,
+            bare: false,
         }
     }
 
@@ -159,6 +174,8 @@ impl MeterArt {
             place: Rect::default(),
             last: Vec::new(),
             shown: None,
+            screen: 0,
+            bare: false,
         }
     }
 
@@ -208,7 +225,14 @@ impl MeterArt {
         }
         let (mut p, _, _) = self.canvas(rect.width, rect.height);
         paint(&mut p);
+        self.key = None;
         self.show(f, rect, p)
+    }
+
+    /// Does a new picture go over whatever is in its cells, a popup
+    /// too?  Kitty's is behind the text.
+    pub fn paints_over(&self) -> bool {
+        self.protocol != ProtocolType::Kitty
     }
 
     /// Can this terminal show images?
@@ -253,7 +277,11 @@ impl MeterArt {
 
     /// Puts the canvas on the screen; `false` if that is not possible.
     fn show(&mut self, f: &mut Frame, rect: Rect, mut pixmap: Pixmap) -> bool {
-        let moved = self.shown.is_none() || self.place != rect;
+        // was it away, with other things in its cells meanwhile?
+        let screen = SCREENS.load(Ordering::Relaxed);
+        let back = self.screen + 1 < screen;
+        self.screen = screen;
+        let moved = self.shown.is_none() || self.place != rect || (back && self.bare);
         let slow = self.protocol != ProtocolType::Kitty;
         if !moved && slow && self.last != pixmap.bytes() && self.sent.is_some_and(|at| at.elapsed() < SLOW_STEP) {
             self.waiting = true;
@@ -278,7 +306,13 @@ impl MeterArt {
                 ProtocolType::Sixel => {
                     // sixel knows no translucent pixels
                     pixmap.flatten(self.backdrop());
-                    Sixel::new(pixmap.into_image(), size, self.tmux).map(Protocol::Sixel)
+                    self.bare = !moved && !self.tmux;
+                    Sixel::new(pixmap.into_image(), size, self.tmux).map(|mut sixel| {
+                        if self.bare {
+                            unerased(&mut sixel.data);
+                        }
+                        Protocol::Sixel(sixel)
+                    })
                 }
                 ProtocolType::Halfblocks => return false,
             };
@@ -299,6 +333,17 @@ impl MeterArt {
             }
             None => false,
         }
+    }
+}
+
+/// A sixel comes with the order to erase its cells first, and a
+/// terminal may show them empty before the picture is there: it
+/// flickers.  Not needed where the picture before is in the same
+/// cells, for a sixel of ours has no pixels which let it through.
+/// (Not in tmux, where the order is wrapped with the picture.)
+fn unerased(data: &mut String) {
+    if let Some(picture) = data.find("\x1bP") {
+        data.drain(..picture);
     }
 }
 
@@ -718,6 +763,24 @@ fn segments(p: &mut Pixmap, meter: &Meter, count: usize, cell_width: f32, cell_h
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sixel which follows another in the same cells does not erase
+    /// them first, the one before it does.
+    #[test]
+    fn a_later_sixel_does_not_erase() {
+        let image = || Pixmap::new(20, 40).into_image();
+        let first = Sixel::new(image(), Size::new(2, 2), false).unwrap().data;
+        assert!(first.starts_with("\x1b[2X"), "{:?}", &first[..12]);
+
+        let mut later = first.clone();
+        unerased(&mut later);
+        assert!(later.starts_with("\x1bP"));
+        assert!(first.ends_with(&later));
+        // and nothing else is lost when there is nothing to take away
+        let mut again = later.clone();
+        unerased(&mut again);
+        assert_eq!(again, later);
+    }
 
     fn playing() -> Meter {
         let mut meter = Meter::new_still();

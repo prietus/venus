@@ -66,6 +66,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    crate::meter_art::next_screen();
     // a theme has a background of its own, and its colour for text
     if let Some(base) = theme::current().base() {
         f.buffer_mut().set_style(area, base);
@@ -809,7 +810,13 @@ fn playing(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some((key, _)) = app.playing_cover().filter(|_| song.is_some()) {
         let rows = area.height.saturating_sub(TEXT_ROWS);
         // while music plays the cover moves, if it was asked to
-        let moves = app.moving.on() && status.as_ref().is_some_and(|s| s.state == PlayState::Play) && left.width >= 4 && rows >= 2;
+        // (not under a popup where it would be drawn over it)
+        let covered = app.moving.paints_over() && matches!(app.mode, Mode::Help | Mode::Pick { .. } | Mode::Form { .. });
+        let moves = app.moving.on()
+            && !covered
+            && status.as_ref().is_some_and(|s| s.state == PlayState::Play)
+            && left.width >= 4
+            && rows >= 2;
         let moved = moves
             && app.cover_image(&key).is_some_and(|image| {
                 let (cols, rows) = cover_size(app, left.width, rows);

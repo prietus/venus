@@ -25,6 +25,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use crossterm::event::EventStream;
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::{execute, queue};
 use futures::StreamExt;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -279,7 +281,12 @@ async fn run(args: Args) -> Result<()> {
     let result = loop {
         if app.dirty {
             app.dirty = false;
-            if let Err(e) = terminal.draw(|f| ui::draw(f, &mut app)) {
+            // the whole screen at once, where the terminal knows how:
+            // else it may show a picture which is only half there
+            let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
+            let drawn = terminal.draw(|f| ui::draw(f, &mut app)).map(|_| ());
+            let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+            if let Err(e) = drawn {
                 break Err(e.into());
             }
         }

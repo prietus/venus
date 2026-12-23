@@ -269,6 +269,11 @@ impl Moving {
         self.kind != Move::Still && self.art.available()
     }
 
+    /// Does it go over a popup which is open?
+    pub fn paints_over(&self) -> bool {
+        self.art.paints_over()
+    }
+
     pub fn possible(&self) -> bool {
         self.art.available()
     }
